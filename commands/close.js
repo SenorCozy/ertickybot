@@ -6,7 +6,7 @@ const {
   ActionRowBuilder,
   PermissionsBitField,
 } = require("discord.js");
-const { db } = require("../database");
+const { canWorkTickets } = require("../roles");
 
 require("dotenv").config();
 
@@ -23,10 +23,12 @@ module.exports = {
         interaction.user.id
       );
 
-      // ✅ Restrict access to users with the "Active Helper" role
-      if (!guildMember.roles.cache.has(process.env.ACTIVE_HELPER_ROLE)) {
+      // ✅ Active Helpers, or any moderator (moderators don't need the helper
+      // role on top — see roles.js)
+      if (!canWorkTickets(guildMember)) {
         return interaction.reply({
-          content: "❌ You need the 'Active Helper' role to close tickets.",
+          content:
+            "❌ You need the 'Active Helper' role (or a moderator role) to close tickets.",
           flags: 64,
         });
       }
@@ -37,6 +39,14 @@ module.exports = {
         console.warn("⚠️ Ticket channel not found during closure.");
         return interaction.reply({
           content: "Ticket channel not found.",
+          flags: 64,
+        });
+      }
+
+      // Only tickets can be closed (never a similarly-named channel elsewhere).
+      if (ticketChannel.parentId !== process.env.TICKET_CATEGORY_ID) {
+        return interaction.reply({
+          content: "❌ This command can only be used inside a ticket channel.",
           flags: 64,
         });
       }

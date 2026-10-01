@@ -1,21 +1,27 @@
-const { db, addUniqueUser, incrementTicketPlatform } = require("../database");
+const {
+  db,
+  dbGet,
+  addUniqueUser,
+  incrementTicketPlatform,
+} = require("../database");
 require("dotenv").config();
-const marked = require("marked");
-const he = require("he");
-const { encryptText } = require("../crypto");
-const { scheduleDeletion, formatEta } = require("../channelDeletionQueue");
+const { closeTicket } = require("../ticketCloser");
+const { buildTicketOverwrites } = require("../ticketPermissions");
+const {
+  canWorkTickets,
+  canClaimTickets,
+  isStaffMod,
+  isModerator,
+} = require("../roles");
 const {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
   EmbedBuilder,
   ChannelType,
-  PermissionsBitField,
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
-  Client,
-  Events,
 } = require("discord.js");
 const {
   buildClaimRow,
@@ -114,10 +120,20 @@ module.exports = {
           if (command) await command.execute(interaction);
         } catch (error) {
           console.error("❌ Error executing command:", error);
-          return interaction.reply({
+          // The command may already have replied/deferred; replying again would
+          // throw a second error, so pick the right call and never throw.
+          const payload = {
             content: "An error occurred while processing your command.",
             flags: 64,
-          });
+          };
+          try {
+            if (interaction.replied || interaction.deferred) {
+              await interaction.followUp(payload);
+            } else {
+              await interaction.reply(payload);
+            }
+          } catch {}
+          return;
         }
       }
 
@@ -150,18 +166,10 @@ module.exports = {
           const member = await interaction.guild.members.fetch(
             interaction.user.id
           );
-          const isHelper = member.roles.cache.has(
-            process.env.ACTIVE_HELPER_ROLE
-          );
-          const isTicketMod = member.roles.cache.has(
-            process.env.TICKET_MODERATOR_ROLE
-          );
-          const isEldenMod = member.roles.cache.has(
-            process.env.ELDEN_MODERATOR
-          );
-          const isEnforcer = member.roles.cache.has(process.env.ELDEN_ENFORCER);
 
-          if (!isHelper && !isTicketMod && !isEldenMod && !isEnforcer) {
+          // Helpers and any moderator may close (moderators no longer need
+          // Active Helper on top of their moderator role — see roles.js).
+          if (!canWorkTickets(member)) {
             return interaction.editReply({
               content:
                 "❌ You don’t have permission to close this ticket directly.",
@@ -190,7 +198,7 @@ module.exports = {
                 ticketChannel,
                 closedBy: interaction.user,
                 closureReason,
-                // skipPermissionCheck not needed since we just checked roles
+                skipPermissionCheck: true, // roles were just verified above
               });
 
               // ⛔ No further editReply/followUp here; closeTicket() already responded.
@@ -475,8 +483,9 @@ module.exports = {
               interaction.user.id
             );
 
-            // Require Active Helper
-            if (!member.roles.cache.has(process.env.ACTIVE_HELPER_ROLE)) {
+            // Active Helpers — or staff moderators, who never need the helper
+            // role on top (same rule as the /claim command).
+            if (!canClaimTickets(member)) {
               return interaction.followUp({
                 content:
                   "❌ You need the 'Active Helper' role to claim tickets.",
@@ -504,10 +513,7 @@ module.exports = {
                 }
 
                 // Prevent creator claiming unless mod
-                const isMod = member.roles.cache.has(
-                  process.env.TICKET_MODERATOR_ROLE
-                );
-                if (interaction.user.id === ticket.user_id && !isMod) {
+                if (interaction.user.id === ticket.user_id && !isStaffMod(member)) {
                   return interaction.followUp({
                     content:
                       "❌ You can’t claim your own ticket unless you’re a Ticket Moderator.",
@@ -549,80 +555,20 @@ module.exports = {
                       return;
                     }
 
-                    // Update channel permissions (best-effort; already deferred)
+                    // Update channel permissions (best-effort; already deferred).
+                    // Built by the shared helper so every ticket path agrees on
+                    // who has access; helpers added with /add are preserved.
                     try {
-                      await ticketChannel.permissionOverwrites.set([
-                        {
-                          id: interaction.guild.id,
-                          deny: [PermissionsBitField.Flags.ViewChannel],
-                        },
-                        {
-                          id: ticket.user_id,
-                          allow: [
-                            PermissionsBitField.Flags.ViewChannel,
-                            PermissionsBitField.Flags.SendMessages,
-                            PermissionsBitField.Flags.ReadMessageHistory,
-                          ],
-                        },
-                        {
-                          id: interaction.user.id,
-                          allow: [
-                            PermissionsBitField.Flags.ViewChannel,
-                            PermissionsBitField.Flags.SendMessages,
-                            PermissionsBitField.Flags.ReadMessageHistory,
-                          ],
-                        },
-                        {
-                          id: process.env.TICKET_MODERATOR_ROLE,
-                          allow: [
-                            PermissionsBitField.Flags.ViewChannel,
-                            PermissionsBitField.Flags.SendMessages,
-                            PermissionsBitField.Flags.ReadMessageHistory,
-                          ],
-                        },
-                        {
-                          id: process.env.ELDEN_MODERATOR,
-                          allow: [
-                            PermissionsBitField.Flags.ViewChannel,
-                            PermissionsBitField.Flags.SendMessages,
-                            PermissionsBitField.Flags.ReadMessageHistory,
-                          ],
-                        },
-                        {
-                          id: process.env.ELDEN_ENFORCER,
-                          allow: [
-                            PermissionsBitField.Flags.ViewChannel,
-                            PermissionsBitField.Flags.SendMessages,
-                            PermissionsBitField.Flags.ReadMessageHistory,
-                          ],
-                        },
-                        {
-                          id: process.env.REPUTATION_BOT,
-                          allow: [
-                            PermissionsBitField.Flags.ViewChannel,
-                            PermissionsBitField.Flags.SendMessages,
-                            PermissionsBitField.Flags.ReadMessageHistory,
-                          ],
-                        },
-                        {
-                          id: process.env.BOTS,
-                          allow: [
-                            PermissionsBitField.Flags.ViewChannel,
-                            PermissionsBitField.Flags.SendMessages,
-                            PermissionsBitField.Flags.ReadMessageHistory,
-                          ],
-                        },
-                        {
-                          id: interaction.client.user.id,
-                          allow: [
-                            PermissionsBitField.Flags.ViewChannel,
-                            PermissionsBitField.Flags.SendMessages,
-                            PermissionsBitField.Flags.ManageChannels,
-                            PermissionsBitField.Flags.ReadMessageHistory,
-                            PermissionsBitField.Flags.ManageMessages,
-                          ],
-                        },
-                      ]);
+                      await ticketChannel.permissionOverwrites.set(
+                        buildTicketOverwrites({
+                          guild: interaction.guild,
+                          botUserId: interaction.client.user.id,
+                          creatorId: ticket.user_id,
+                          claimerId: interaction.user.id,
+                          existing: ticketChannel.permissionOverwrites.cache,
+                          dropIds: ticket.claimed_by ? [ticket.claimed_by] : [],
+                        })
+                      );
                     } catch (permErr) {
                       console.error("⚠️ Overwrites failed:", permErr);
                     }
@@ -763,72 +709,21 @@ module.exports = {
                       });
                     }
 
-                    // Restore/relax perms (adjust to your policy)
+                    // Restore baseline permissions: Active Helpers can see the
+                    // ticket again, the previous claimer's personal access is
+                    // dropped, and the reputation bot keeps access (the old
+                    // copy-pasted list here forgot it, breaking reps).
                     try {
-                      await ticketChannel.permissionOverwrites.set([
-                        {
-                          id: interaction.guild.id,
-                          deny: [PermissionsBitField.Flags.ViewChannel],
-                        },
-                        {
-                          id: ticket.user_id,
-                          allow: [
-                            PermissionsBitField.Flags.ViewChannel,
-                            PermissionsBitField.Flags.SendMessages,
-                            PermissionsBitField.Flags.ReadMessageHistory,
-                          ],
-                        },
-                        {
-                          id: process.env.ACTIVE_HELPER_ROLE,
-                          allow: [
-                            PermissionsBitField.Flags.ViewChannel,
-                            PermissionsBitField.Flags.SendMessages,
-                            PermissionsBitField.Flags.ReadMessageHistory,
-                          ],
-                        },
-                        {
-                          id: process.env.TICKET_MODERATOR_ROLE,
-                          allow: [
-                            PermissionsBitField.Flags.ViewChannel,
-                            PermissionsBitField.Flags.SendMessages,
-                            PermissionsBitField.Flags.ReadMessageHistory,
-                          ],
-                        },
-                        {
-                          id: process.env.ELDEN_MODERATOR,
-                          allow: [
-                            PermissionsBitField.Flags.ViewChannel,
-                            PermissionsBitField.Flags.SendMessages,
-                            PermissionsBitField.Flags.ReadMessageHistory,
-                          ],
-                        },
-                        {
-                          id: process.env.ELDEN_ENFORCER,
-                          allow: [
-                            PermissionsBitField.Flags.ViewChannel,
-                            PermissionsBitField.Flags.SendMessages,
-                            PermissionsBitField.Flags.ReadMessageHistory,
-                          ],
-                        },
-                        {
-                          id: process.env.BOTS,
-                          allow: [
-                            PermissionsBitField.Flags.ViewChannel,
-                            PermissionsBitField.Flags.SendMessages,
-                            PermissionsBitField.Flags.ReadMessageHistory,
-                          ],
-                        },
-                        {
-                          id: interaction.client.user.id,
-                          allow: [
-                            PermissionsBitField.Flags.ViewChannel,
-                            PermissionsBitField.Flags.SendMessages,
-                            PermissionsBitField.Flags.ManageChannels,
-                            PermissionsBitField.Flags.ReadMessageHistory,
-                            PermissionsBitField.Flags.ManageMessages,
-                          ],
-                        },
-                      ]);
+                      await ticketChannel.permissionOverwrites.set(
+                        buildTicketOverwrites({
+                          guild: interaction.guild,
+                          botUserId: interaction.client.user.id,
+                          creatorId: ticket.user_id,
+                          claimerId: null,
+                          existing: ticketChannel.permissionOverwrites.cache,
+                          dropIds: [ticket.claimed_by],
+                        })
+                      );
                     } catch (owErr) {
                       console.error("⚠️ Overwrite set failed:", owErr);
                     }
@@ -884,51 +779,45 @@ module.exports = {
         // Handle undo rep/remove rep button
         else if (interaction.customId.startsWith("undo_rep_")) {
           console.log("🔴 Undo Rep button clicked");
-          await interaction.deferReply();
+          // Ephemeral: refusals/errors stay private to the person who clicked
+          // (the old public defer left a stuck "thinking…" bubble and mixed
+          // followUp/editReply). Success is announced in the channel below.
+          await interaction.deferReply({ flags: 64 });
 
           const messageId = interaction.customId.split("_")[2];
           const channel = interaction.channel;
 
           try {
-            const targetMessage = await channel.messages.fetch(messageId);
+            const targetMessage = await channel.messages
+              .fetch(messageId)
+              .catch(() => null);
 
             if (!targetMessage) {
               return interaction.editReply({
-                content: "❌ The message could not be found.",
+                content:
+                  "❌ The message could not be found (it may already have been removed).",
               });
             }
 
-            // ✅ Allow override for these roles
-            const bypassRoles = [
-              process.env.TICKET_MODERATOR_ROLE,
-              process.env.ELDEN_MODERATOR,
-              process.env.ELDEN_ENFORCER,
-            ];
-
-            const hasBypass = interaction.member.roles.cache.some((role) =>
-              bypassRoles.includes(role.id)
-            );
-
-            // ✅ Allow author, mentioned user, or bypass
+            // ✅ Allow author, mentioned user, or any moderator
             const mentionedUsers = targetMessage.mentions.users.map(
               (user) => user.id
             );
             const hasPermission =
               interaction.user.id === targetMessage.author.id ||
               mentionedUsers.includes(interaction.user.id) ||
-              hasBypass;
+              isModerator(interaction.member);
 
             if (!hasPermission) {
-              return interaction.followUp({
+              return interaction.editReply({
                 content: "❌ You do not have permission to undo this rep.",
-                flags: 64,
               });
             }
 
             // ✅ Delete the rep message
             await targetMessage.delete();
 
-            // ✅ Disable the "Undo Rep" button on the original interaction message
+            // ✅ Disable the "Undo Rep" button on the original prompt message
             try {
               const originalMessage = interaction.message;
               if (originalMessage) {
@@ -946,15 +835,23 @@ module.exports = {
               console.warn("⚠️ Could not disable undo rep button:", editErr);
             }
 
-            await interaction.followUp({
+            await interaction.editReply({
               content: "🗑️ The rep message has been deleted.",
             });
+            await channel
+              .send({
+                content: `🗑️ The rep message was removed by <@${interaction.user.id}>.`,
+                allowedMentions: { parse: [] }, // mention without pinging
+              })
+              .catch(() => {});
           } catch (error) {
             console.error("❌ Error deleting message:", error);
-            return interaction.editReply({
-              content:
-                "Failed to undo rep. Please tag ticket handlers for help.",
-            });
+            return interaction
+              .editReply({
+                content:
+                  "Failed to undo rep. Please tag ticket handlers for help.",
+              })
+              .catch(() => {});
           }
         }
 
@@ -1058,179 +955,31 @@ const GENERAL_PLATFORM_ROLES = {
 };
 // Step 2: Create a ticket channel based on platform selection
 // Step 2: Create a ticket channel based on platform selection
+// Users whose ticket is being created right now. Without this, a double-click
+// (or two quick clicks on different platform buttons) ran this function twice
+// at once for the same person: both passed the "already has a ticket" check
+// before either had inserted a row, and two channels were created.
+const creatingTicketFor = new Set();
+
 async function createPlatformTicket(interaction, client) {
+  const userId = interaction.user.id;
   try {
     // Ensure we’re ACKed once
     await safeDeferReply(interaction, { flags: 64 });
 
-    const guild = interaction.guild;
-    const ticketCreator = interaction.user;
-
-    const member = await guild.members.fetch(ticketCreator.id).catch((err) => {
-      console.error("❌ Failed to fetch user:", err);
-      return null;
-    });
-
-    if (!member) {
+    if (creatingTicketFor.has(userId)) {
       return safeEditReply(interaction, {
         content:
-          "❌ An error occurred. You must be in the server to create a ticket.",
+          "⏳ Your ticket is already being created — please wait a moment.",
       });
     }
+    creatingTicketFor.add(userId);
 
-    // 🔍 Check blacklist
-    db.get(
-      "SELECT * FROM blacklist WHERE user_id = ?",
-      [ticketCreator.id],
-      async (err, row) => {
-        if (err) {
-          console.error("❌ Error checking blacklist:", err);
-          return safeEditReply(interaction, {
-            content:
-              "❌ An error occurred while checking your ticket eligibility.",
-          });
-        }
-
-        if (row) {
-          return safeEditReply(interaction, {
-            content: `❌ You are **blacklisted** from creating tickets.\n**Reason:** ${
-              row.reason || "No reason provided."
-            }`,
-          });
-        }
-
-        const platform = interaction.customId;
-        const generalRoleId = GENERAL_PLATFORM_ROLES[platform];
-        const platformHelperRoleId = PLATFORM_HELPER_ROLES[platform];
-
-        if (!generalRoleId || !platformHelperRoleId) {
-          return safeEditReply(interaction, {
-            content: "❌ Invalid platform selected.",
-          });
-        }
-
-        // assign general platform role (best-effort)
-        try {
-          await assignGeneralPlatformRole(member, generalRoleId);
-        } catch (assignErr) {
-          console.warn("⚠️ Failed to assign general platform role:", assignErr);
-        }
-
-        // 🔍 Check DB for existing ticket
-        let existingTicket;
-        try {
-          existingTicket = await getExistingTicket(ticketCreator.id);
-        } catch (existErr) {
-          console.error("❌ Error checking for existing ticket:", existErr);
-          return safeEditReply(interaction, {
-            content:
-              "❌ An error occurred while checking for existing tickets.",
-          });
-        }
-
-        if (existingTicket) {
-          return safeEditReply(interaction, {
-            content: `❗ You already have an open ticket: <#${existingTicket.channel_id}>`,
-          });
-        }
-
-        // 🔍 Double-check a channel doesn’t already exist
-        const potentialChannel = guild.channels.cache.find(
-          (ch) =>
-            ch.name === `ticket-${ticketCreator.username}` &&
-            ch.parentId === TICKET_CATEGORY_ID
-        );
-
-        if (potentialChannel) {
-          console.warn(
-            `⚠️ Found existing channel with matching name: ${potentialChannel.id}`
-          );
-          return safeEditReply(interaction, {
-            content: `❗ You already have a ticket channel that might be active: <#${potentialChannel.id}>`,
-          });
-        }
-
-        // ✅ Create channel
-        let ticketChannel;
-        try {
-          ticketChannel = await createTicketChannel(
-            guild,
-            ticketCreator,
-            client,
-            interaction
-          );
-          console.log(`✅ Ticket channel created: ${ticketChannel.id}`);
-        } catch (channelErr) {
-          console.error("❌ Error creating ticket channel:", channelErr);
-          return safeEditReply(interaction, {
-            content: "❌ An error occurred while creating your ticket channel.",
-          });
-        }
-
-        // 💾 Store in DB
-        try {
-          await storeTicketInDatabase(
-            ticketCreator,
-            platform,
-            ticketChannel.id
-          );
-        } catch (storeErr) {
-          console.error("❌ Error storing ticket in DB:", storeErr);
-          return safeEditReply(interaction, {
-            content:
-              "❌ An error occurred while saving your ticket in the database.",
-          });
-        }
-
-        // 🕒 Update last activity (best-effort)
-        db.run(
-          "UPDATE tickets SET last_activity = ? WHERE channel_id = ?",
-          [new Date().toISOString(), ticketChannel.id],
-          (err) => {
-            if (err) {
-              console.error(
-                "❌ Failed to update last_activity timestamp:",
-                err
-              );
-            } else {
-              console.log(
-                `🕒 Set last_activity for ticket ${ticketChannel.id}`
-              );
-            }
-          }
-        );
-
-        // 📩 Send embed and reminder
-        try {
-          await sendTicketEmbed(
-            ticketChannel,
-            ticketCreator,
-            platformHelperRoleId
-          );
-        } catch (embedErr) {
-          console.warn("⚠️ Failed to send ticket embed:", embedErr);
-        }
-
-        // small pause, then reminder
-        await new Promise((r) => setTimeout(r, 3000));
-
-        try {
-          await ticketChannel.send({
-            content:
-              `💡 **Reminder:** Please remember to **thank your helper** after your request is complete!\n` +
-              `Mention them using \`@username\` and include the word **"thank you"** in the same message. ` +
-              `This helps them gain reputation and unlock new roles! 🎖️`,
-          });
-        } catch (reminderErr) {
-          console.warn("⚠️ Failed to send reminder message:", reminderErr);
-        }
-
-        return safeEditReply(interaction, {
-          content: `✅ Your ticket has been created: <#${ticketChannel.id}>`,
-          components: [],
-        });
-      }
-    );
+    try {
+      await createPlatformTicketCore(interaction, client);
+    } finally {
+      creatingTicketFor.delete(userId);
+    }
   } catch (outerErr) {
     console.error("❌ Unexpected error in createPlatformTicket:", outerErr);
     return safeEditReply(interaction, {
@@ -1239,38 +988,152 @@ async function createPlatformTicket(interaction, client) {
   }
 }
 
-// ✅ Helper function to fetch all messages in a channel
-async function fetchAllMessages(channel) {
-  try {
-    let messages = [];
-    let lastMessageId = null;
+async function createPlatformTicketCore(interaction, client) {
+  const guild = interaction.guild;
+  const ticketCreator = interaction.user;
 
-    while (true) {
-      try {
-        // ✅ Fetch messages in batches of 100 (Discord limit)
-        const fetchedMessages = await channel.messages.fetch({
-          limit: 100,
-          ...(lastMessageId && { before: lastMessageId }),
-        });
+  const member = await guild.members.fetch(ticketCreator.id).catch((err) => {
+    console.error("❌ Failed to fetch user:", err);
+    return null;
+  });
 
-        if (fetchedMessages.size === 0) break; // ✅ Stop if no more messages
-
-        messages.push(...fetchedMessages.values());
-        lastMessageId = fetchedMessages.last()?.id;
-
-        if (!lastMessageId) break; // ✅ Prevents infinite loop if there's an unexpected issue
-      } catch (fetchError) {
-        console.error("❌ Error fetching messages batch:", fetchError);
-        break; // ✅ Stop fetching if there's an error
-      }
-    }
-
-    return messages.reverse(); // ✅ Ensure chronological order
-  } catch (error) {
-    console.error("❌ Unexpected error in fetchAllMessages function:", error);
-    return []; // ✅ Return an empty array in case of failure to prevent crashes
+  if (!member) {
+    return safeEditReply(interaction, {
+      content:
+        "❌ An error occurred. You must be in the server to create a ticket.",
+    });
   }
+
+  // 🔍 Check blacklist
+  let blacklistRow;
+  try {
+    blacklistRow = await dbGet("SELECT * FROM blacklist WHERE user_id = ?", [
+      ticketCreator.id,
+    ]);
+  } catch (err) {
+    console.error("❌ Error checking blacklist:", err);
+    return safeEditReply(interaction, {
+      content: "❌ An error occurred while checking your ticket eligibility.",
+    });
+  }
+
+  if (blacklistRow) {
+    return safeEditReply(interaction, {
+      content: `❌ You are **blacklisted** from creating tickets.\n**Reason:** ${
+        blacklistRow.reason || "No reason provided."
+      }`,
+    });
+  }
+
+  const platform = interaction.customId;
+  const generalRoleId = GENERAL_PLATFORM_ROLES[platform];
+  const platformHelperRoleId = PLATFORM_HELPER_ROLES[platform];
+
+  if (!generalRoleId || !platformHelperRoleId) {
+    return safeEditReply(interaction, {
+      content: "❌ Invalid platform selected.",
+    });
+  }
+
+  // assign the general platform role if they don't already have it (best-effort)
+  try {
+    await assignGeneralPlatformRole(member, generalRoleId);
+  } catch (assignErr) {
+    console.warn("⚠️ Failed to assign general platform role:", assignErr);
+  }
+
+  // 🔍 Check DB for existing ticket
+  let existingTicket;
+  try {
+    existingTicket = await getExistingTicket(ticketCreator.id);
+  } catch (existErr) {
+    console.error("❌ Error checking for existing ticket:", existErr);
+    return safeEditReply(interaction, {
+      content: "❌ An error occurred while checking for existing tickets.",
+    });
+  }
+
+  if (existingTicket) {
+    return safeEditReply(interaction, {
+      content: `❗ You already have an open ticket: <#${existingTicket.channel_id}>`,
+    });
+  }
+
+  // 🔍 Double-check a channel doesn’t already exist
+  const potentialChannel = guild.channels.cache.find(
+    (ch) =>
+      ch.name === `ticket-${ticketCreator.username}` &&
+      ch.parentId === TICKET_CATEGORY_ID
+  );
+
+  if (potentialChannel) {
+    console.warn(
+      `⚠️ Found existing channel with matching name: ${potentialChannel.id}`
+    );
+    return safeEditReply(interaction, {
+      content: `❗ You already have a ticket channel that might be active: <#${potentialChannel.id}>`,
+    });
+  }
+
+  // ✅ Create channel
+  let ticketChannel;
+  try {
+    ticketChannel = await createTicketChannel(
+      guild,
+      ticketCreator,
+      client,
+      interaction
+    );
+    console.log(`✅ Ticket channel created: ${ticketChannel.id}`);
+  } catch (channelErr) {
+    console.error("❌ Error creating ticket channel:", channelErr);
+    return safeEditReply(interaction, {
+      content: "❌ An error occurred while creating your ticket channel.",
+    });
+  }
+
+  // 💾 Store in DB
+  try {
+    await storeTicketInDatabase(ticketCreator, platform, ticketChannel.id);
+  } catch (storeErr) {
+    console.error("❌ Error storing ticket in DB:", storeErr);
+    // Don't leave an untracked, orphaned channel behind.
+    await ticketChannel
+      .delete()
+      .catch((e) => console.error("❌ Could not remove orphaned channel:", e));
+    return safeEditReply(interaction, {
+      content: "❌ An error occurred while saving your ticket in the database.",
+    });
+  }
+
+  // 📩 Send embed and reminder
+  try {
+    await sendTicketEmbed(ticketChannel, ticketCreator, platformHelperRoleId);
+  } catch (embedErr) {
+    console.warn("⚠️ Failed to send ticket embed:", embedErr);
+  }
+
+  // small pause, then reminder
+  await new Promise((r) => setTimeout(r, 3000));
+
+  try {
+    await ticketChannel.send({
+      content:
+        `💡 **Reminder:** Please remember to **thank your helper** after your request is complete!\n` +
+        `Mention them using \`@username\` and include the word **"thank you"** in the same message. ` +
+        `This helps them gain reputation and unlock new roles! 🎖️`,
+    });
+  } catch (reminderErr) {
+    console.warn("⚠️ Failed to send reminder message:", reminderErr);
+  }
+
+  return safeEditReply(interaction, {
+    content: `✅ Your ticket has been created: <#${ticketChannel.id}>`,
+    components: [],
+  });
 }
+
+
 
 async function assignGeneralPlatformRole(member, roleId) {
   if (!member.roles.cache.has(roleId)) {
@@ -1308,16 +1171,10 @@ function getExistingTicket(userId) {
 
 function storeTicketInDatabase(user, platform, channelId) {
   return new Promise((resolve, reject) => {
+    const now = new Date().toISOString();
     db.run(
-      "INSERT INTO tickets (user_id, username, platform, channel_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      [
-        user.id,
-        user.username,
-        platform,
-        channelId,
-        "open",
-        new Date().toISOString(),
-      ],
+      "INSERT INTO tickets (user_id, username, platform, channel_id, status, created_at, last_activity) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [user.id, user.username, platform, channelId, "open", now, now],
       (dbErr) => {
         if (dbErr) {
           console.error("❌ Error inserting ticket into database:", dbErr);
@@ -1407,79 +1264,12 @@ async function createTicketChannel(guild, user, client, interaction) {
     name: `ticket-${user.username}`,
     type: ChannelType.GuildText,
     parent: TICKET_CATEGORY_ID,
-    permissionOverwrites: [
-      {
-        id: guild.id, // @everyone
-        deny: [PermissionsBitField.Flags.ViewChannel],
-      },
-      {
-        id: user.id, // Ticket creator
-        allow: [
-          PermissionsBitField.Flags.ViewChannel,
-          PermissionsBitField.Flags.SendMessages,
-          PermissionsBitField.Flags.ReadMessageHistory,
-        ],
-      },
-      {
-        id: process.env.ACTIVE_HELPER_ROLE, // Active Helper role
-        allow: [
-          PermissionsBitField.Flags.ViewChannel,
-          PermissionsBitField.Flags.SendMessages,
-          PermissionsBitField.Flags.ReadMessageHistory,
-        ],
-      },
-      {
-        id: process.env.TICKET_MODERATOR_ROLE, // Ticket Moderators
-        allow: [
-          PermissionsBitField.Flags.ViewChannel,
-          PermissionsBitField.Flags.SendMessages,
-          PermissionsBitField.Flags.ReadMessageHistory,
-          PermissionsBitField.Flags.ManageChannels,
-        ],
-      },
-      {
-        id: process.env.ELDEN_MODERATOR, // ✅ New role
-        allow: [
-          PermissionsBitField.Flags.ViewChannel,
-          PermissionsBitField.Flags.SendMessages,
-          PermissionsBitField.Flags.ReadMessageHistory,
-        ],
-      },
-      {
-        id: process.env.ELDEN_ENFORCER, // ✅ New role
-        allow: [
-          PermissionsBitField.Flags.ViewChannel,
-          PermissionsBitField.Flags.SendMessages,
-          PermissionsBitField.Flags.ReadMessageHistory,
-        ],
-      },
-      {
-        id: process.env.REPUTATION_BOT, // ✅ New role
-        allow: [
-          PermissionsBitField.Flags.ViewChannel,
-          PermissionsBitField.Flags.SendMessages,
-          PermissionsBitField.Flags.ReadMessageHistory,
-        ],
-      },
-      {
-        id: process.env.BOTS, // ✅ New role
-        allow: [
-          PermissionsBitField.Flags.ViewChannel,
-          PermissionsBitField.Flags.SendMessages,
-          PermissionsBitField.Flags.ReadMessageHistory,
-        ],
-      },
-      {
-        id: client.user.id, // The bot
-        allow: [
-          PermissionsBitField.Flags.ViewChannel,
-          PermissionsBitField.Flags.SendMessages,
-          PermissionsBitField.Flags.ManageChannels,
-          PermissionsBitField.Flags.ReadMessageHistory,
-          PermissionsBitField.Flags.ManageMessages,
-        ],
-      },
-    ],
+    // Same access rules as claim/unclaim/transfer — see ticketPermissions.js.
+    permissionOverwrites: buildTicketOverwrites({
+      guild,
+      botUserId: client.user.id,
+      creatorId: user.id,
+    }),
   });
 
   // Update statistics after ticket channel creation
@@ -1504,381 +1294,4 @@ async function createTicketChannel(guild, user, client, interaction) {
   });
 
   return ticketChannel;
-}
-
-// Tracks channel IDs currently mid-close so a duplicate close (e.g. user
-// clicks "I don't need help" the same instant a helper opens the close modal)
-// doesn't race the channel delete + DB cleanup.
-const closingChannelIds = new Set();
-
-// Retry channel.delete() with backoff. Treats Discord 10003 ("Unknown Channel"
-// — already deleted) as success, so a manually-deleted channel still finishes
-// cleanup cleanly. Returns true on confirmed delete, false on exhaustion.
-async function deleteChannelWithRetry(channel, ticketId) {
-  const attempts = 3;
-  for (let i = 1; i <= attempts; i++) {
-    try {
-      console.log(
-        `🪦 Deleting ticket channel attempt #${i} (channel=${channel.id} ticketId=${ticketId})`
-      );
-      await channel.delete();
-      console.log(
-        `✅ Channel deleted (channel=${channel.id} ticketId=${ticketId}).`
-      );
-      return true;
-    } catch (e) {
-      const code = e && (e.code || (e.rawError && e.rawError.code));
-      if (code === 10003) {
-        console.log(
-          `ℹ️ Channel already gone (channel=${channel.id} ticketId=${ticketId}) — treating as deleted.`
-        );
-        return true;
-      }
-      console.error(
-        `⚠️ Channel delete attempt #${i} failed (channel=${channel.id} ticketId=${ticketId}): ${
-          e.message || e
-        }`
-      );
-      if (i < attempts) {
-        await new Promise((r) => setTimeout(r, 1500 * i));
-      }
-    }
-  }
-  return false;
-}
-
-async function closeTicket({
-  ticketChannel,
-  closedBy,
-  closureReason = "Closed by ticket opener (idle reminder button)",
-  skipPermissionCheck = false,
-  interaction, // may be undefined OR already deferred/replied
-}) {
-  // helper that safely responds exactly once for this interaction
-  const respond = async (payload) => {
-    try {
-      if (!interaction) return;
-      // If we already sent a reply: always follow up
-      if (interaction.replied) return await interaction.followUp(payload);
-      // If deferred (either deferReply or deferUpdate) but no reply yet,
-      // prefer followUp() — editReply() is invalid for deferUpdate().
-      if (interaction.deferred) return await interaction.followUp(payload);
-      // Fresh interaction: first response
-      return await interaction.reply(payload);
-    } catch (_) {
-      // swallow reply errors (expired token, channel deleted, etc.)
-    }
-  };
-
-  const ticketChannelId = ticketChannel.id;
-  const member = ticketChannel.guild.members.cache.get(closedBy.id);
-  const isHelper = member?.roles.cache.has(process.env.ACTIVE_HELPER_ROLE);
-  const isMod =
-    member?.roles.cache.has(process.env.TICKET_MODERATOR_ROLE) ||
-    member?.roles.cache.has(process.env.ELDEN_MODERATOR) ||
-    member?.roles.cache.has(process.env.ELDEN_ENFORCER);
-
-  if (!skipPermissionCheck && !isHelper && !isMod) {
-    await respond({
-      content: "❌ You don’t have permission to close this ticket directly.",
-      flags: 64,
-    });
-    return;
-  }
-
-  // Category guard — refuse to act on anything outside TICKET_CATEGORY_ID so
-  // we can NEVER accidentally close/delete a similarly-named `ticket-*`
-  // channel from another category (e.g. a moderator-ticket channel).
-  const expectedCategoryId = process.env.TICKET_CATEGORY_ID;
-  if (!expectedCategoryId) {
-    console.error(
-      "❌ closeTicket refused: TICKET_CATEGORY_ID is not configured."
-    );
-    await respond({
-      content:
-        "❌ Server config missing TICKET_CATEGORY_ID — refusing to close.",
-      flags: 64,
-    });
-    return;
-  }
-  if (ticketChannel.parentId !== expectedCategoryId) {
-    console.error(
-      `❌ closeTicket refused: channel=${ticketChannelId} name=${ticketChannel.name} parent=${ticketChannel.parentId} is NOT in ticket category ${expectedCategoryId}.`
-    );
-    await respond({
-      content:
-        "❌ This channel isn't in the ticket category — refusing to close to prevent accidental deletion of an unrelated ticket-named channel.",
-      flags: 64,
-    });
-    return;
-  }
-
-  // Concurrency guard — block a duplicate close on the same channel.
-  if (closingChannelIds.has(ticketChannelId)) {
-    console.log(
-      `↩️ closeTicket: already closing channel=${ticketChannelId} — duplicate ignored.`
-    );
-    await respond({
-      content: "⌛ This ticket is already being closed — please wait.",
-      flags: 64,
-    });
-    return;
-  }
-  closingChannelIds.add(ticketChannelId);
-
-  try {
-    await new Promise((resolveOuter) => {
-      db.get(
-        "SELECT * FROM tickets WHERE channel_id = ?",
-        [ticketChannelId],
-        async (err, ticket) => {
-          try {
-            if (err || !ticket) {
-              console.error("❌ Error fetching ticket data:", err);
-              await respond({
-                content: "❌ This ticket is not registered in the database.",
-                flags: 64,
-              });
-              return;
-            }
-
-            console.log(
-              `🔻 Closing ticket id=${ticket.id} channel=${ticketChannelId} (closedBy=${closedBy.username}, reason="${closureReason}")`
-            );
-
-            // --- gather transcript (best-effort) ---
-            let messages = [];
-            try {
-              messages = await fetchAllMessages(ticketChannel);
-            } catch (fetchError) {
-              console.error(
-                "❌ Error fetching messages for transcript:",
-                fetchError
-              );
-            }
-
-            const formattedMessages = messages.map((msg) => ({
-              user_id: msg.author.id,
-              username: msg.author.username,
-              avatar: msg.author.displayAvatarURL?.({ dynamic: true }),
-              content:
-                msg.content?.trim() ||
-                (msg.attachments.size
-                  ? "(Image/GIF attached)"
-                  : "(No content)"),
-              timestamp: msg.createdTimestamp,
-              attachments: msg.attachments.size
-                ? JSON.stringify(
-                    [...msg.attachments.values()].map((a) => a.proxyURL)
-                  )
-                : null,
-              embeds: msg.embeds.length
-                ? JSON.stringify(msg.embeds.map((e) => e.toJSON()))
-                : null,
-              reactions: msg.reactions.cache.size
-                ? JSON.stringify(
-                    msg.reactions.cache.map((r) => ({
-                      emoji: r.emoji.name,
-                      count: r.count,
-                    }))
-                  )
-                : null,
-            }));
-
-            const transcriptId = `transcript_${Date.now()}`;
-
-            // --- write transcript header (with error logging) ---
-            db.run(
-              `INSERT INTO transcripts
-               (id, ticket_id, user_id, username, closed_by, closed_by_username, closure_reason, created_at, closed_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-              [
-                transcriptId,
-                ticket.id,
-                ticket.user_id,
-                ticket.username,
-                closedBy.id,
-                closedBy.username,
-                closureReason,
-                ticket.created_at,
-                new Date().toISOString(),
-              ],
-              (e) => {
-                if (e)
-                  console.error("❌ Failed to write transcript header:", e);
-              }
-            );
-
-            // --- write transcript messages (with error logging) ---
-            for (const msg of formattedMessages) {
-              db.run(
-                `INSERT INTO transcript_messages
-                 (transcript_id, user_id, username, avatar_url, message, timestamp, attachment_url, embed_data, reactions)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                [
-                  transcriptId,
-                  msg.user_id,
-                  msg.username,
-                  msg.avatar,
-                  encryptText(msg.content),
-                  msg.timestamp,
-                  msg.attachments,
-                  msg.embeds,
-                  msg.reactions,
-                ],
-                (e) => {
-                  if (e)
-                    console.error(
-                      "❌ Failed to write transcript message:",
-                      e.message || e
-                    );
-                }
-              );
-            }
-            console.log(
-              `📜 Wrote transcript ${transcriptId} (${formattedMessages.length} messages) for ticket id=${ticket.id}.`
-            );
-
-            const transcriptUrl = `${process.env.TRANSCRIPT_BASE_URL}/${transcriptId}`;
-            const formatTimestamp = (iso) =>
-              `<t:${Math.floor(new Date(iso).getTime() / 1000)}:F>`;
-
-            // --- log embed ---
-            const embed = new EmbedBuilder()
-              .setColor(0xff0000)
-              .setTitle("🎟️ Ticket Closed")
-              .addFields(
-                { name: "📄 Ticket ID", value: `${ticket.id}`, inline: true },
-                {
-                  name: "✅ Opened By",
-                  value: `<@${ticket.user_id}>`,
-                  inline: true,
-                },
-                {
-                  name: "🔴 Closed By",
-                  value: `<@${closedBy.id}>`,
-                  inline: true,
-                },
-                { name: "📝 Reason", value: closureReason },
-                {
-                  name: "📅 Date Created",
-                  value: formatTimestamp(ticket.created_at),
-                  inline: true,
-                },
-                {
-                  name: "📅 Date Closed",
-                  value: formatTimestamp(new Date().toISOString()),
-                  inline: true,
-                }
-              );
-
-            if (ticket.claimed_by) {
-              embed.addFields({
-                name: "🎯 Claimed By",
-                value: `<@${ticket.claimed_by}>`,
-                inline: true,
-              });
-            }
-
-            const row = new ActionRowBuilder().addComponents(
-              new ButtonBuilder()
-                .setLabel("📜 View Online Transcript")
-                .setStyle(ButtonStyle.Link)
-                .setURL(transcriptUrl)
-            );
-
-            // --- send to logs channel (best-effort) ---
-            const logsChannel = ticketChannel.guild.channels.cache.get(
-              process.env.TRANSCRIPT_CHANNEL_ID
-            );
-            try {
-              if (logsChannel)
-                await logsChannel.send({ embeds: [embed], components: [row] });
-            } catch (e) {
-              console.error("⚠️ Could not post transcript log:", e);
-            }
-
-            // Mark closed BEFORE attempting the channel delete, so the row is
-            // out of `status='open'` queries (idle check, dashboard) even if
-            // the channel delete fails and we have to leave the row behind.
-            db.run(
-              `UPDATE tickets SET status = 'closed' WHERE id = ?`,
-              [ticket.id],
-              (e) => {
-                if (e)
-                  console.error(
-                    "❌ Failed to mark ticket closed before delete:",
-                    e
-                  );
-              }
-            );
-
-            // Attempt channel delete with retries. ONLY remove the DB row
-            // after a confirmed delete — this is what makes the "row gone,
-            // channel orphaned" production bug impossible. On exhaustion the
-            // row stays as status='closed' so `/delete` (or a future
-            // reconciler) can finish the cleanup safely.
-            const deleted = await scheduleDeletion(
-              () => deleteChannelWithRetry(ticketChannel, ticket.id),
-              (waitMs) =>
-                ticketChannel.send({
-                  content:
-                    `🕒 This ticket will close automatically in **${formatEta(
-                      waitMs
-                    )}** — staggering channel deletions to avoid tripping ` +
-                    `the server's anti-nuke protection. No action needed.`,
-                })
-            );
-
-            if (deleted) {
-              db.run(
-                `DELETE FROM tickets WHERE id = ?`,
-                [ticket.id],
-                (e) => {
-                  if (e)
-                    console.error(
-                      "❌ Failed to delete ticket row after channel delete:",
-                      e
-                    );
-                  else
-                    console.log(
-                      `🗑️ DB row removed for ticket id=${ticket.id}.`
-                    );
-                }
-              );
-              // No interaction reply on success: the channel was just deleted,
-              // so the interaction's webhook target is gone and any followUp
-              // would just error out (swallowed). The disappearing channel is
-              // the user's confirmation; the embed sent to TRANSCRIPT_CHANNEL_ID
-              // above is the staff-visible record.
-              console.log(
-                `✅ Ticket id=${ticket.id} closed; channel ${ticketChannelId} removed.`
-              );
-            } else {
-              console.error(
-                `❌ Channel ${ticketChannelId} could not be deleted after retries — DB row kept (status='closed') for recovery via /delete.`
-              );
-              await respond({
-                content:
-                  "⚠️ Transcript saved and ticket marked closed, but the channel could not be deleted automatically. Please run `/delete` to finish removing it.",
-                flags: 64,
-              });
-            }
-          } catch (innerErr) {
-            console.error("❌ closeTicket flow error:", innerErr);
-            try {
-              await respond({
-                content: "❌ Error during ticket close.",
-                flags: 64,
-              });
-            } catch {}
-          } finally {
-            resolveOuter();
-          }
-        }
-      );
-    });
-  } finally {
-    closingChannelIds.delete(ticketChannelId);
-  }
 }

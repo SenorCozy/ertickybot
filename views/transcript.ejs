@@ -6,10 +6,8 @@
     <title>Transcript - Ticket <%= transcript.ticket_id %></title>
     <!-- Styles -->
     <link rel="stylesheet" href="/transcript.css" />
-
-    <!-- Libraries for markdown parsing and HTML entity decoding -->
-    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/he/he.js"></script>
+    <!-- Markdown is rendered server-side by safeMarkdown.js (HTML-neutralised).
+         No third-party scripts are loaded on this page. -->
   </head>
 
   <body>
@@ -58,10 +56,9 @@
               </span>
             </div>
 
-            <!-- Message Text (Markdown-decoded) -->
+            <!-- Message Text (safe, HTML-neutralised markdown) -->
             <div class="content markdown-content">
-              <%- message.message ?
-              marked.parse(he.decode(he.decode(message.message))) : "" %>
+              <%- renderMarkdown(message.message) %>
             </div>
 
             <!-- Attachments -->
@@ -88,14 +85,13 @@
             <div class="embed-container force-wrap no-overflow hyphenate">
               <div class="embed-header">
                 <strong class="embed-title">
-                  <%- embed.title ? he.decode(embed.title) : "Embed" %>
+                  <%= embed.title ? he.decode(embed.title) : "Embed" %>
                 </strong>
               </div>
               <div class="embed-content">
-                <p class="embed-description markdown-content">
-                  <%- embed.description ?
-                  marked.parse(he.decode(embed.description)) : "" %>
-                </p>
+                <div class="embed-description markdown-content">
+                  <%- renderMarkdown(embed.description) %>
+                </div>
               </div>
 
               <% if (embed.thumbnail) { %>

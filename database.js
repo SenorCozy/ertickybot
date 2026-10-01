@@ -382,6 +382,22 @@ function initializeTables() {
       }
     );
 
+    // Indexes for the lookups the bot does constantly. Without these,
+    // viewing one transcript scanned the entire transcript_messages table, and
+    // every ticket lookup scanned all tickets. IF NOT EXISTS makes this a no-op
+    // after the first boot.
+    const indexes = [
+      "CREATE INDEX IF NOT EXISTS idx_transcript_messages_transcript_id ON transcript_messages(transcript_id)",
+      "CREATE INDEX IF NOT EXISTS idx_tickets_channel_id ON tickets(channel_id)",
+      "CREATE INDEX IF NOT EXISTS idx_tickets_user_status ON tickets(user_id, status)",
+      "CREATE INDEX IF NOT EXISTS idx_transcripts_closed_at ON transcripts(closed_at)",
+    ];
+    for (const sql of indexes) {
+      db.run(sql, (err) => {
+        if (err) console.error("❌ Error creating index:", err.message, "|", sql);
+      });
+    }
+
     db.run("COMMIT");
   });
 }
@@ -543,8 +559,71 @@ function getStats(callback) {
   });
 }
 
+// ✅ Save a closed ticket's transcript: the header row plus every message.
+// `messages` entries are { user_id, username, avatar, message, timestamp,
+// attachments, embeds, reactions } where `message` is already encrypted.
+// Messages go in 50 per INSERT (9 bound values each) instead of one statement
+// per message. If any chunk fails the partial transcript is removed and the
+// error is thrown, so callers can refuse to delete the ticket channel (a
+// half-saved transcript must never be the only copy).
+const TRANSCRIPT_INSERT_CHUNK = 50;
+
+async function saveTranscript(header, messages) {
+  await dbRun(
+    `INSERT INTO transcripts
+       (id, ticket_id, user_id, username, closed_by, closed_by_username, closure_reason, created_at, closed_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      header.id,
+      header.ticketId,
+      header.userId,
+      header.username,
+      header.closedBy,
+      header.closedByUsername,
+      header.closureReason,
+      header.createdAt,
+      header.closedAt,
+    ]
+  );
+
+  try {
+    for (let i = 0; i < messages.length; i += TRANSCRIPT_INSERT_CHUNK) {
+      const chunk = messages.slice(i, i + TRANSCRIPT_INSERT_CHUNK);
+      const placeholders = chunk
+        .map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .join(", ");
+      const params = chunk.flatMap((m) => [
+        header.id,
+        m.user_id,
+        m.username,
+        m.avatar,
+        m.message,
+        m.timestamp,
+        m.attachments,
+        m.embeds,
+        m.reactions,
+      ]);
+      await dbRun(
+        `INSERT INTO transcript_messages
+           (transcript_id, user_id, username, avatar_url, message, timestamp, attachment_url, embed_data, reactions)
+         VALUES ${placeholders}`,
+        params
+      );
+    }
+  } catch (err) {
+    await dbRun("DELETE FROM transcript_messages WHERE transcript_id = ?", [
+      header.id,
+    ]).catch(() => {});
+    await dbRun("DELETE FROM transcripts WHERE id = ?", [header.id]).catch(
+      () => {}
+    );
+    throw err;
+  }
+}
+
 // ✅ Export modules
 module.exports = {
+  saveTranscript,
   db,
   backupDatabase,
   deleteOldBackups,

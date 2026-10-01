@@ -44,24 +44,55 @@
         return html.replace(/</g, "&lt;").replace(/>/g, "&gt;");
       }
 
+      const MAX_LOG_ENTRIES = 1000; // keep a long-open page from bloating
+      const placeholders = new Set();
+
       function appendLog(message, type = "log") {
         const logContainer =
           type === "error"
             ? document.getElementById("errorLogContainer")
             : document.getElementById("generalLogContent");
 
+        // Clear the "Loading logs..." / "No errors yet..." placeholder once
+        if (!placeholders.has(logContainer)) {
+          placeholders.add(logContainer);
+          logContainer.textContent = "";
+        }
+
         const logMessage = document.createElement("div");
         logMessage.className = type === "error" ? "error-log" : "general-log";
 
-        logMessage.innerHTML = `<pre>${escapeHTML(message)}</pre>`;
+        // textContent (not innerHTML): log lines can contain user-typed text.
+        const pre = document.createElement("pre");
+        pre.textContent = String(message);
+        logMessage.appendChild(pre);
         logContainer.appendChild(logMessage);
+
+        while (logContainer.childElementCount > MAX_LOG_ENTRIES) {
+          logContainer.removeChild(logContainer.firstElementChild);
+        }
 
         // Auto-scroll
         logContainer.parentElement.scrollTop = logContainer.scrollHeight;
       }
 
-      socket.on("logUpdate", (message) => appendLog(message));
-      socket.on("errorLogUpdate", (message) => appendLog(message, "error"));
+      // The server sends history as an ARRAY of lines when you connect, then
+      // single lines as they happen. Handle both.
+      const appendAll = (payload, type) =>
+        (Array.isArray(payload) ? payload : [payload]).forEach((line) =>
+          appendLog(line, type)
+        );
+
+      socket.on("logHistory", (lines) => appendAll(lines, "log"));
+      socket.on("logUpdate", (message) => appendAll(message, "log"));
+      socket.on("errorLogUpdate", (message) => appendAll(message, "error"));
+      socket.on("connect_error", (err) => {
+        const box = document.getElementById("generalLogContent");
+        box.textContent =
+          err && err.message === "unauthorized"
+            ? "Not authorised — log in as a moderator and refresh."
+            : "Connection problem: " + (err && err.message);
+      });
     </script>
   </body>
 </html>

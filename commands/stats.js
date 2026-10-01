@@ -1,5 +1,6 @@
-const { SlashCommandBuilder } = require("@discordjs/builders");
+const { SlashCommandBuilder } = require("discord.js");
 const { getStats } = require("../database");
+const { canWorkTickets } = require("../roles");
 
 require("dotenv").config();
 
@@ -14,10 +15,11 @@ module.exports = {
       interaction.user.id
     );
 
-    // ✅ Restrict access to users with the "Active Helper" role
-    if (!guildMember.roles.cache.has(process.env.ACTIVE_HELPER_ROLE)) {
+    // ✅ Active Helpers and moderators (see roles.js)
+    if (!canWorkTickets(guildMember)) {
       return interaction.reply({
-        content: "❌ You need the 'Active Helper' role to use this command.",
+        content:
+          "❌ You need the 'Active Helper' role (or a moderator role) to use this command.",
         flags: 64, // Ephemeral message
       });
     }

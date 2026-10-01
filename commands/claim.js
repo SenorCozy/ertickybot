@@ -6,6 +6,7 @@ const {
   ButtonStyle,
 } = require("discord.js");
 const { db } = require("../database");
+const { buildTicketOverwrites } = require("../ticketPermissions");
 const {
   buildClaimRow,
   buildQuickUnclaimRow,
@@ -110,80 +111,19 @@ module.exports = {
             return;
           }
 
-          // Update channel permissions (replace overwrites)
+          // Update channel permissions (shared builder; helpers added with
+          // /add are kept, a previous claimer being taken over is dropped).
           try {
-            await ticketChannel.permissionOverwrites.set([
-              {
-                id: interaction.guild.id,
-                deny: [PermissionsBitField.Flags.ViewChannel],
-              },
-              {
-                id: ticket.user_id,
-                allow: [
-                  PermissionsBitField.Flags.ViewChannel,
-                  PermissionsBitField.Flags.SendMessages,
-                  PermissionsBitField.Flags.ReadMessageHistory,
-                ],
-              },
-              {
-                id: user.id, // new claimer
-                allow: [
-                  PermissionsBitField.Flags.ViewChannel,
-                  PermissionsBitField.Flags.SendMessages,
-                  PermissionsBitField.Flags.ReadMessageHistory,
-                ],
-              },
-              {
-                id: process.env.TICKET_MODERATOR_ROLE,
-                allow: [
-                  PermissionsBitField.Flags.ViewChannel,
-                  PermissionsBitField.Flags.SendMessages,
-                  PermissionsBitField.Flags.ReadMessageHistory,
-                ],
-              },
-              {
-                id: process.env.ELDEN_MODERATOR,
-                allow: [
-                  PermissionsBitField.Flags.ViewChannel,
-                  PermissionsBitField.Flags.SendMessages,
-                  PermissionsBitField.Flags.ReadMessageHistory,
-                ],
-              },
-              {
-                id: process.env.ELDEN_ENFORCER,
-                allow: [
-                  PermissionsBitField.Flags.ViewChannel,
-                  PermissionsBitField.Flags.SendMessages,
-                  PermissionsBitField.Flags.ReadMessageHistory,
-                ],
-              },
-              {
-                id: process.env.REPUTATION_BOT,
-                allow: [
-                  PermissionsBitField.Flags.ViewChannel,
-                  PermissionsBitField.Flags.SendMessages,
-                  PermissionsBitField.Flags.ReadMessageHistory,
-                ],
-              },
-              {
-                id: process.env.BOTS,
-                allow: [
-                  PermissionsBitField.Flags.ViewChannel,
-                  PermissionsBitField.Flags.SendMessages,
-                  PermissionsBitField.Flags.ReadMessageHistory,
-                ],
-              },
-              {
-                id: interaction.client.user.id,
-                allow: [
-                  PermissionsBitField.Flags.ViewChannel,
-                  PermissionsBitField.Flags.SendMessages,
-                  PermissionsBitField.Flags.ManageChannels,
-                  PermissionsBitField.Flags.ReadMessageHistory,
-                  PermissionsBitField.Flags.ManageMessages,
-                ],
-              },
-            ]);
+            await ticketChannel.permissionOverwrites.set(
+              buildTicketOverwrites({
+                guild: interaction.guild,
+                botUserId: interaction.client.user.id,
+                creatorId: ticket.user_id,
+                claimerId: user.id,
+                existing: ticketChannel.permissionOverwrites.cache,
+                dropIds: previousClaimer ? [previousClaimer] : [],
+              })
+            );
           } catch (permErr) {
             console.error("⚠️ Overwrites failed:", permErr);
           }

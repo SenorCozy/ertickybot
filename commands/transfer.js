@@ -1,5 +1,6 @@
 const { SlashCommandBuilder, PermissionsBitField } = require("discord.js");
 const { db } = require("../database");
+const { buildTicketOverwrites } = require("../ticketPermissions");
 require("dotenv").config();
 
 const {
@@ -108,80 +109,20 @@ module.exports = {
               });
             }
 
-            // Replace channel overwrites to match your claim policy
+            // Replace channel overwrites with the shared access rules: the new
+            // helper gets access, the previous one's personal access is
+            // dropped, and helpers added with /add are kept.
             try {
-              await ticketChannel.permissionOverwrites.set([
-                {
-                  id: interaction.guild.id,
-                  deny: [PermissionsBitField.Flags.ViewChannel],
-                },
-                {
-                  id: ticket.user_id, // ticket creator
-                  allow: [
-                    PermissionsBitField.Flags.ViewChannel,
-                    PermissionsBitField.Flags.SendMessages,
-                    PermissionsBitField.Flags.ReadMessageHistory,
-                  ],
-                },
-                {
-                  id: newHelper.id, // new claimer
-                  allow: [
-                    PermissionsBitField.Flags.ViewChannel,
-                    PermissionsBitField.Flags.SendMessages,
-                    PermissionsBitField.Flags.ReadMessageHistory,
-                  ],
-                },
-                {
-                  id: process.env.TICKET_MODERATOR_ROLE,
-                  allow: [
-                    PermissionsBitField.Flags.ViewChannel,
-                    PermissionsBitField.Flags.SendMessages,
-                    PermissionsBitField.Flags.ReadMessageHistory,
-                  ],
-                },
-                {
-                  id: process.env.ELDEN_MODERATOR,
-                  allow: [
-                    PermissionsBitField.Flags.ViewChannel,
-                    PermissionsBitField.Flags.SendMessages,
-                    PermissionsBitField.Flags.ReadMessageHistory,
-                  ],
-                },
-                {
-                  id: process.env.ELDEN_ENFORCER,
-                  allow: [
-                    PermissionsBitField.Flags.ViewChannel,
-                    PermissionsBitField.Flags.SendMessages,
-                    PermissionsBitField.Flags.ReadMessageHistory,
-                  ],
-                },
-                {
-                  id: process.env.REPUTATION_BOT,
-                  allow: [
-                    PermissionsBitField.Flags.ViewChannel,
-                    PermissionsBitField.Flags.SendMessages,
-                    PermissionsBitField.Flags.ReadMessageHistory,
-                  ],
-                },
-                {
-                  id: process.env.BOTS,
-                  allow: [
-                    PermissionsBitField.Flags.ViewChannel,
-                    PermissionsBitField.Flags.SendMessages,
-                    PermissionsBitField.Flags.ReadMessageHistory,
-                  ],
-                },
-                {
-                  id: interaction.client.user.id,
-                  allow: [
-                    PermissionsBitField.Flags.ViewChannel,
-                    PermissionsBitField.Flags.SendMessages,
-                    PermissionsBitField.Flags.ManageChannels,
-                    PermissionsBitField.Flags.ReadMessageHistory,
-                    PermissionsBitField.Flags.ManageMessages,
-                  ],
-                },
-              ]);
+              await ticketChannel.permissionOverwrites.set(
+                buildTicketOverwrites({
+                  guild: interaction.guild,
+                  botUserId: interaction.client.user.id,
+                  creatorId: ticket.user_id,
+                  claimerId: newHelper.id,
+                  existing: ticketChannel.permissionOverwrites.cache,
+                  dropIds: previousHelperId ? [previousHelperId] : [],
+                })
+              );
             } catch (permErr) {
               console.error(
                 "⚠️ Failed to set overwrites on transfer:",

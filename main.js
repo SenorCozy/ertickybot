@@ -22,17 +22,27 @@ const cookieParser = require("cookie-parser");
 const { exec } = require("child_process");
 const fs = require("fs");
 const http = require("http");
+const util = require("util");
+const nodeCrypto = require("crypto");
 const { Server } = require("socket.io");
 const {
   db,
+  dbGet,
+  dbAll,
+  dbRun,
   backupDatabase,
   deleteOldBackups,
   closeDatabase,
 } = require("./database");
-const marked = require("marked");
 const he = require("he");
-const { encryptText, decryptText } = require("./crypto");
-const { scheduleDeletion, formatEta } = require("./channelDeletionQueue");
+const { decryptText } = require("./crypto");
+const { renderMarkdown } = require("./safeMarkdown");
+const { isModerator } = require("./roles");
+const { RotatingLog, tailLines } = require("./logger");
+const {
+  closeTicket,
+  reconcileClosedTickets,
+} = require("./ticketCloser");
 
 // Remove all existing listeners for the interactionCreate event
 client.removeAllListeners("interactionCreate");
@@ -106,6 +116,13 @@ function gracefulShutdown(signal, exitCode) {
 
   try {
     if (idleInterval) clearInterval(idleInterval);
+  } catch {}
+
+  // Stop accepting web requests/sockets (server/io are defined further down;
+  // the try/catch covers a very early crash before they exist).
+  try {
+    io.close();
+    server.close();
   } catch {}
 
   Promise.resolve()
@@ -246,7 +263,12 @@ async function pollForRepReaction(message, mentionCount) {
 }
 
 client.on("messageCreate", async (message) => {
-  if (message.author.bot) return;
+  if (message.author.bot || !message.guild) return;
+
+  // Cheap pre-filter: tickets only live in TICKET_CATEGORY_ID, so don't hit
+  // the database for every message sent anywhere else in the server.
+  const ticketCategoryId = process.env.TICKET_CATEGORY_ID;
+  if (ticketCategoryId && message.channel.parentId !== ticketCategoryId) return;
 
   // 🔍 Check if this is a ticket channel
   db.get(
@@ -285,8 +307,10 @@ client.on("messageCreate", async (message) => {
       const mentionCount = humanMentions.size;
 
       if (hasThankYou && mentionCount > 0) {
+        // Message text is intentionally NOT logged (privacy policy: message
+        // content is only stored in transcripts).
         console.log(
-          `🔵 Possible rep detected (mentions=${mentionCount}, msg=${message.id}): ${message.content}`
+          `🔵 Possible rep detected (mentions=${mentionCount}, msg=${message.id})`
         );
 
         if (repHandledMessageIds.has(message.id)) {
@@ -367,19 +391,49 @@ client.login(process.env.DISCORD_TOKEN).catch((err) => {
 // SQLite connection is owned by ./database (single shared connection, imported
 // above as `db`). main.js no longer opens its own second connection.
 
-//port for server to run on
-const PORT = 3000;
+// Port for the web dashboard (PORT in .env, defaults to 3000).
+const PORT = Number(process.env.PORT) || 3000;
 
-// ✅ Create a log file if it doesn't exist
+// ✅ Logging: async + size-rotated (see logger.js). Previously every log line
+// did a blocking disk write and bot.log grew without bound (79 MB+), and each
+// write re-read the whole file to push it to the browser.
 const logFile = "bot.log";
-if (!fs.existsSync(logFile)) {
-  fs.writeFileSync(logFile, "Bot log initialized...\n");
+const errorLogFile = "error.log";
+const generalLog = new RotatingLog(logFile);
+const errorLog = new RotatingLog(errorLogFile);
+
+// Reject cross-site state-changing requests (POST/DELETE/...). Browsers always
+// send an Origin header on those, and it must match this site. Requests with
+// no Origin header (same-origin GETs, curl) are unaffected.
+function requireSameOrigin(req, res, next) {
+  if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
+  const origin = req.headers.origin;
+  if (!origin) return next();
+  try {
+    const originHost = new URL(origin).host;
+    const allowedHosts = new Set([req.headers.host]);
+    if (process.env.CALLBACK_URL) {
+      allowedHosts.add(new URL(process.env.CALLBACK_URL).host);
+    }
+    if (allowedHosts.has(originHost)) return next();
+  } catch {}
+  console.warn(
+    `⚠️ Blocked cross-site ${req.method} ${req.originalUrl} (origin=${origin})`
+  );
+  return res.status(403).send("Forbidden: cross-site request blocked.");
 }
 
 // ✅ Initialize Express App
 const app = express();
 app.set("view engine", "ejs");
 app.set("views", path.join(__dirname, "views"));
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "same-origin");
+  next();
+});
+app.use(requireSameOrigin);
 app.use(express.static(path.join(__dirname, "public")));
 app.use(bodyParser.urlencoded({ extended: true }));
 app.use(express.json());
@@ -391,51 +445,38 @@ app.use(flash());
 const server = http.createServer(app);
 const io = new Server(server);
 
-// bot logs code
-// ✅ WebSocket for Live Log Updates
-io.on("connection", (socket) => {
+// ✅ Is this Discord user a moderator in our server? Checked against the bot's
+// own view of the server (GuildMembers intent), so it doesn't depend on the
+// user's OAuth token. FAIL CLOSED: any lookup problem means "no".
+async function isModeratorUserId(userId) {
+  try {
+    const guild = client.guilds.cache.get(process.env.GUILD_ID);
+    if (!guild || !userId) return false;
+    const member = await guild.members.fetch(userId).catch(() => null);
+    return !!member && isModerator(member);
+  } catch (error) {
+    console.error("❌ Error checking moderator role:", error);
+    return false;
+  }
+}
+
+// ✅ WebSocket for live log updates. Access is restricted to logged-in
+// moderators by the auth middleware attached after the session setup below.
+io.on("connection", async (socket) => {
   console.log("🟢 New client connected to bot logs.");
   socket.on("error", (error) => {
     console.error("❌ WebSocket error:", error);
   });
 
-  // ✅ Send the entire log history when a client connects
-  fs.readFile(logFile, "utf8", (err, data) => {
-    if (!err && data) {
-      const logLines = data.split("\n").filter((line) => line.trim() !== "");
-      socket.emit("logHistory", logLines);
-    }
+  // Send only the recent tail of each log, never the whole (huge) file.
+  socket.emit("logHistory", await tailLines(logFile));
+  socket.emit("errorLogUpdate", await tailLines(errorLogFile));
+
+  socket.on("requestLogUpdate", async () => {
+    socket.emit("logHistory", await tailLines(logFile));
+    socket.emit("errorLogUpdate", await tailLines(errorLogFile));
   });
 
-  // ✅ Send error log history separately
-  fs.readFile("error.log", "utf8", (err, data) => {
-    if (!err && data) {
-      const errorLines = data.split("\n").filter((line) => line.trim() !== "");
-      socket.emit("errorLogUpdate", errorLines);
-    }
-  });
-
-  // ✅ Listen for manual log update requests
-  socket.on("requestLogUpdate", () => {
-    fs.readFile(logFile, "utf8", (err, data) => {
-      if (!err && data) {
-        const logLines = data.split("\n").filter((line) => line.trim() !== "");
-        socket.emit("logUpdate", logLines);
-      }
-    });
-
-    // ✅ Update error log as well
-    fs.readFile("error.log", "utf8", (err, data) => {
-      if (!err && data) {
-        const errorLines = data
-          .split("\n")
-          .filter((line) => line.trim() !== "");
-        socket.emit("errorLogUpdate", errorLines);
-      }
-    });
-  });
-
-  // ✅ Handle Client Disconnection
   socket.on("disconnect", () => {
     console.log("🔴 Client disconnected from bot logs.");
   });
@@ -445,9 +486,9 @@ io.on("connection", (socket) => {
 const originalLog = console.log;
 console.log = (...args) => {
   try {
-    const message = `[${new Date().toLocaleString()}] ${args.join(" ")}`;
-    fs.appendFileSync(logFile, message + "\n"); // Save to log file
-    io.emit("logUpdate", message); // Send logs to frontend via WebSocket
+    const message = `[${new Date().toLocaleString()}] ${util.format(...args)}`;
+    generalLog.write(message); // async, rotated
+    io.emit("logUpdate", message); // live feed (authenticated sockets only)
   } catch (error) {
     originalLog("❌ Error writing to bot.log:", error);
   }
@@ -458,47 +499,56 @@ console.log = (...args) => {
 const originalError = console.error;
 console.error = (...args) => {
   try {
-    const message = `[${new Date().toLocaleString()}] ERROR: ${args.join(" ")}`;
-    fs.appendFileSync("error.log", message + "\n"); // Save to error log file
-    io.emit("errorLogUpdate", message); // Send errors to frontend
+    const message = `[${new Date().toLocaleString()}] ERROR: ${util.format(
+      ...args
+    )}`;
+    errorLog.write(message);
+    io.emit("errorLogUpdate", message);
   } catch (error) {
     originalError("❌ Error writing to error.log:", error);
   }
   originalError(...args);
 };
 
-// ✅ Function to Log General Bot Events
-function logToFile(message) {
-  try {
-    const timestamp = new Date().toISOString();
-    const logMessage = `[${timestamp}] ${message}\n`;
-    fs.appendFile(logFile, logMessage, (err) => {
-      if (err) console.error("❌ Error writing to log file:", err);
-    });
-
-    // ✅ Send real-time log updates
-    io.emit("logUpdate", logMessage);
-  } catch (error) {
-    console.error("❌ Failed to log event:", error);
-  }
+// ✅ Session secret comes from .env. If it's missing we use a random one for
+// this run (logins reset on restart) rather than a guessable built-in default.
+let sessionSecret = process.env.SESSION_SECRET;
+if (!sessionSecret) {
+  sessionSecret = nodeCrypto.randomBytes(32).toString("hex");
+  console.warn(
+    "⚠️ SESSION_SECRET is not set in .env — using a random one for this run. Dashboard logins will reset on every restart; set SESSION_SECRET to fix."
+  );
 }
 
-app.use(
-  session({
-    secret: process.env.SESSION_SECRET || "supersecret",
-    resave: false,
-    saveUninitialized: false,
-    store: new SQLiteStore({ db: "sessions.db", dir: "./database" }),
-    cookie: {
-      secure: false, // ❌ `false` for local development; should be `true` in production with HTTPS
-      httpOnly: true, // ✅ Prevents client-side JS access for security
-      maxAge: 24 * 60 * 60 * 1000, // ✅ 1-day expiration
-    },
-  })
-);
+const sessionMiddleware = session({
+  secret: sessionSecret,
+  resave: false,
+  saveUninitialized: false,
+  store: new SQLiteStore({ db: "sessions.db", dir: "./database" }),
+  cookie: {
+    secure: false, // stays false: runs behind a proxy without 'trust proxy' set
+    httpOnly: true, // ✅ Prevents client-side JS access for security
+    sameSite: "lax", // ✅ Cross-site POST/DELETE won't carry the login cookie
+    maxAge: 24 * 60 * 60 * 1000, // ✅ 1-day expiration
+  },
+});
 
+app.use(sessionMiddleware);
 app.use(passport.initialize());
 app.use(passport.session());
+
+// ✅ Socket.io auth: same session + passport as the website, and the user must
+// be a moderator. Without this anyone could connect and stream the bot's logs.
+const wrapForSocket = (middleware) => (socket, next) =>
+  middleware(socket.request, {}, next);
+io.use(wrapForSocket(sessionMiddleware));
+io.use(wrapForSocket(passport.initialize()));
+io.use(wrapForSocket(passport.session()));
+io.use(async (socket, next) => {
+  const user = socket.request.user;
+  if (user && (await isModeratorUserId(user.id))) return next();
+  next(new Error("unauthorized"));
+});
 
 // ✅ Middleware: Ensure Bot is Ready
 app.use(async (req, res, next) => {
@@ -509,32 +559,31 @@ app.use(async (req, res, next) => {
   next();
 });
 
-// ✅ OAuth Callback - Stores Access & Refresh Tokens
+// ✅ OAuth — only the `identify` scope is requested. We just need the user's
+// Discord ID; moderator status is then checked via the bot (see
+// isModeratorUserId), so no server/guild scopes or stored tokens are needed.
+const oauthCallbackUrl =
+  process.env.CALLBACK_URL || "https://ticketbot.cc/auth/discord/callback";
+console.log("🔐 OAuth callback URL:", oauthCallbackUrl);
+
 passport.use(
   new passportDiscord(
     {
       clientID: process.env.DISCORD_CLIENT_ID,
       clientSecret: process.env.DISCORD_CLIENT_SECRET,
-      callbackURL: "https://ticketbot.cc/auth/discord/callback",
-      scope: ["identify", "guilds", "guilds.members.read"],
+      callbackURL: oauthCallbackUrl,
+      scope: ["identify"],
     },
-    async (accessToken, refreshToken, profile, done) => {
-      try {
-        profile.accessToken = accessToken;
-        profile.refreshToken = refreshToken;
-        profile.expiresAt = Date.now() + 604800000; // ✅ Token valid for 7 days
-        console.log("✅ OAuth User Authenticated:", profile.username);
-        return done(null, profile);
-      } catch (err) {
-        console.error("❌ OAuth Error:", err);
-        return done(err, null);
-      }
+    (accessToken, refreshToken, profile, done) => {
+      console.log("✅ OAuth User Authenticated:", profile.username);
+      return done(null, { id: profile.id, username: profile.username });
     }
   )
 );
 
+// Only the minimum is kept in the session (no OAuth tokens).
 passport.serializeUser((user, done) => {
-  done(null, user);
+  done(null, { id: user.id, username: user.username });
 });
 
 passport.deserializeUser((obj, done) => {
@@ -591,8 +640,10 @@ app.get(
           return res.redirect("/"); // Redirect to home to break the loop
         }
 
-        // Read `returnTo` from cookie, default to `/tickets`
+        // Read `returnTo` from cookie, default to `/tickets`. Only same-site
+        // paths are allowed (a "//host" or absolute URL would be an open redirect).
         let redirectTo = req.cookies.returnTo || "/tickets";
+        if (!/^\/(?!\/)/.test(redirectTo)) redirectTo = "/dashboard";
 
         // Prevent redirecting to `/auth/discord` in case of a loop
         if (redirectTo === "/auth/discord") {
@@ -700,45 +751,12 @@ app.get(
 
 //bot log view
 
-// ✅ Bot Logs Route (WebSocket-based real-time logs)
-app.get("/botlog", ensureAuthenticated, (req, res) => {
-  try {
-    fs.readFile(logFile, "utf8", (err, data) => {
-      if (err) {
-        console.error("❌ Error reading log file:", err);
-        return res.status(500).send("Error loading bot logs.");
-      }
-      res.render("botlog", { logs: data.split("\n"), user: req.user });
-    });
-  } catch (error) {
-    console.error("❌ Unexpected error loading bot logs:", error);
-    res.status(500).send("Internal Server Error.");
-  }
+// ✅ Bot Logs Route (WebSocket-based real-time logs). Moderators only. The page
+// loads its history over the (authenticated) socket, so there's no need to read
+// the log file here — the old version read the entire file and never used it.
+app.get("/botlog", ensureAuthenticated, checkModeratorRole, (req, res) => {
+  res.render("botlog", { logs: [], user: req.user });
 });
-
-// ✅ Watch `bot.log` for changes and send updates via WebSocket
-fs.watch(logFile, (eventType, filename) => {
-  if (filename && eventType === "change") {
-    try {
-      fs.readFile(logFile, "utf8", (err, data) => {
-        if (err) {
-          console.error("❌ Error reading bot.log:", err);
-          return;
-        }
-        io.emit("logUpdate", data); // Send log updates to connected clients
-      });
-    } catch (error) {
-      console.error("❌ Unexpected error in log watcher:", error);
-    }
-  }
-});
-
-//fake error test
-setTimeout(() => {
-  console.error(
-    "❌ Test Error: This is a fake error to test the error log system!"
-  );
-}, 5000);
 
 // View List of Transcripts with Correct Numbering
 app.get(
@@ -889,9 +907,20 @@ app.get("/transcripts/:id", ensureAuthenticated, checkModeratorRole, async (req,
         (err, rows) => {
           if (err) reject(err);
           else {
-            // Decrypt stored message text, then decode HTML entities before passing to EJS
+            // Decrypt stored message text, then decode HTML entities before
+            // passing to EJS. One undecryptable row (e.g. a changed key) shows
+            // a placeholder instead of taking down the whole transcript page.
             rows.forEach((row) => {
-              row.message = he.decode(decryptText(row.message));
+              let text;
+              try {
+                text = decryptText(row.message);
+              } catch (decryptErr) {
+                console.error(
+                  `❌ Could not decrypt transcript message id=${row.id}: ${decryptErr.message}`
+                );
+                text = "[⚠️ This message could not be decrypted]";
+              }
+              row.message = he.decode(text);
             });
             resolve(rows);
           }
@@ -899,7 +928,7 @@ app.get("/transcripts/:id", ensureAuthenticated, checkModeratorRole, async (req,
       );
     });
 
-    res.render("transcript", { transcript, messages, marked, he }); // Pass `he` to EJS
+    res.render("transcript", { transcript, messages, renderMarkdown, he });
   } catch (error) {
     console.error("❌ Error fetching transcript:", error);
     res.status(500).send("Server error");
@@ -976,241 +1005,96 @@ app.get("/logout", (req, res) => {
   }
 })();
 
-app.post("/close/:id", async (req, res) => {
-  try {
-    const ticketId = req.params.id;
-    const user = req.user;
-
-    db.get(
-      "SELECT * FROM tickets WHERE id = ?",
-      [ticketId],
-      async (err, ticket) => {
-        if (err || !ticket) {
-          console.error("❌ Ticket not found or DB error:", err);
-          return res.status(404).json({ message: "Ticket not found." });
-        }
-
-        const guild = client.guilds.cache.get(process.env.GUILD_ID);
-        if (!guild) {
-          console.error("❌ Guild not found.");
-          return res
-            .status(500)
-            .json({ message: "Bot is not connected to the server." });
-        }
-
-        const ticketChannel = guild.channels.cache.get(ticket.channel_id);
-        let transcriptId;
-
-        if (ticketChannel) {
-          try {
-            const messages = await fetchAllMessages(ticketChannel);
-            const formattedMessages = messages
-              .map((msg) => ({
-                user_id: msg.author.id,
-                username: msg.author.username,
-                avatar: msg.author.displayAvatarURL({ dynamic: true }),
-                content: msg.content?.trim().length
-                  ? msg.content
-                  : msg.attachments.size > 0
-                  ? "(Image/GIF attached)"
-                  : "(No content)",
-                timestamp: msg.createdTimestamp,
-                attachments:
-                  msg.attachments.size > 0
-                    ? JSON.stringify(msg.attachments.map((a) => a.proxyURL))
-                    : null,
-                embeds:
-                  msg.embeds.length > 0
-                    ? JSON.stringify(msg.embeds.map((e) => e.toJSON()))
-                    : null,
-                reactions:
-                  msg.reactions.cache.size > 0
-                    ? JSON.stringify(
-                        msg.reactions.cache.map((r) => ({
-                          emoji: r.emoji.name,
-                          count: r.count,
-                        }))
-                      )
-                    : null,
-              }))
-              .reverse();
-
-            transcriptId = `transcript_${Date.now()}`;
-
-            db.run(
-              `INSERT INTO transcripts (id, ticket_id, user_id, username, closed_by, closed_by_username, closure_reason, created_at, closed_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-              [
-                transcriptId,
-                ticket.id,
-                ticket.user_id,
-                ticket.username,
-                "Admin",
-                "Force closed by admin",
-                "Forced closure via dashboard",
-                ticket.created_at,
-                new Date().toISOString(),
-              ]
-            );
-
-            formattedMessages.forEach((msg) => {
-              db.run(
-                `INSERT INTO transcript_messages (transcript_id, user_id, username, avatar_url, message, timestamp, attachment_url, embed_data, reactions)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                [
-                  transcriptId,
-                  msg.user_id,
-                  msg.username,
-                  msg.avatar,
-                  encryptText(msg.content),
-                  msg.timestamp,
-                  msg.attachments,
-                  msg.embeds,
-                  msg.reactions,
-                ]
-              );
-            });
-
-            const logChannel = guild.channels.cache.get(
-              process.env.TRANSCRIPT_CHANNEL_ID
-            );
-            if (logChannel) {
-              const transcriptUrl = `${process.env.TRANSCRIPT_BASE_URL}/${transcriptId}`;
-              await logChannel.send({
-                embeds: [
-                  new EmbedBuilder()
-                    .setColor(0xff0000)
-                    .setTitle("⚠️ Ticket Force Closed")
-                    .addFields(
-                      {
-                        name: "📄 Ticket ID",
-                        value: `${ticket.id}`,
-                        inline: true,
-                      },
-                      {
-                        name: "✅ Opened By",
-                        value: `<@${ticket.user_id}>`,
-                        inline: true,
-                      },
-                      {
-                        name: "🔴 Closed By",
-                        value: "Admin (Forced Close)",
-                        inline: true,
-                      },
-                      {
-                        name: "📝 Reason",
-                        value: "Forced closure via dashboard",
-                        inline: false,
-                      },
-                      {
-                        name: "📅 Date Created",
-                        value: `<t:${Math.floor(
-                          new Date(ticket.created_at).getTime() / 1000
-                        )}:F>`,
-                        inline: true,
-                      },
-                      {
-                        name: "📅 Date Closed",
-                        value: `<t:${Math.floor(Date.now() / 1000)}:F>`,
-                        inline: true,
-                      }
-                    ),
-                ],
-                components: [
-                  new ActionRowBuilder().addComponents(
-                    new ButtonBuilder()
-                      .setLabel("View Transcript")
-                      .setStyle(ButtonStyle.Link)
-                      .setURL(transcriptUrl)
-                  ),
-                ],
-              });
-            }
-
-            await scheduleDeletion(
-              () => ticketChannel.delete(),
-              (waitMs) =>
-                ticketChannel.send({
-                  content:
-                    `🕒 This ticket will close automatically in **${formatEta(
-                      waitMs
-                    )}** — staggering channel deletions to avoid tripping ` +
-                    `the server's anti-nuke protection. No action needed.`,
-                })
-            ).catch((err) =>
-              console.warn(
-                "⚠️ Channel already deleted or could not delete:",
-                err
-              )
-            );
-          } catch (transcriptErr) {
-            console.error(
-              "❌ Error generating transcript or deleting channel:",
-              transcriptErr
-            );
-          }
-        } else {
-          console.warn(
-            "⚠️ Ticket channel not found. Skipping transcript and deletion."
-          );
-        }
-
-        // Final DB update and cleanup
-        try {
-          db.run(
-            "UPDATE tickets SET status = 'closed' WHERE id = ?",
-            [ticketId],
-            (err) => {
-              if (err)
-                console.error("❌ Failed to force-close ticket:", err);
-            }
-          );
-          return res.json({ message: "Ticket force-closed successfully." });
-        } catch (updateErr) {
-          console.error("❌ Final DB cleanup error:", updateErr);
-          return res
-            .status(500)
-            .json({ message: "Ticket closed, but cleanup failed." });
-        }
+// ✅ Force-close a ticket from the dashboard — moderators only.
+// Runs through the exact same closeTicket() pipeline as the Discord buttons
+// (transcript, category guard, duplicate-close lock, anti-nuke deletion queue)
+// and answers right away: the queued channel deletion may wait minutes, which
+// is far too long to hold an HTTP request open (Cloudflare gives up at ~100s).
+app.post(
+  "/close/:id",
+  ensureAuthenticated,
+  checkModeratorRole,
+  async (req, res) => {
+    try {
+      const ticket = await dbGet("SELECT * FROM tickets WHERE id = ?", [
+        req.params.id,
+      ]);
+      if (!ticket) {
+        return res.status(404).json({ message: "Ticket not found." });
       }
-    );
-  } catch (error) {
-    console.error("❌ Uncaught error in force-close:", error);
-    return res
-      .status(500)
-      .json({ message: "Unhandled server error during force close." });
+
+      const guild = client.guilds.cache.get(process.env.GUILD_ID);
+      if (!guild) {
+        console.error("❌ Guild not found.");
+        return res
+          .status(500)
+          .json({ message: "Bot is not connected to the server." });
+      }
+
+      const ticketChannel = guild.channels.cache.get(ticket.channel_id);
+      if (!ticketChannel) {
+        // The channel is already gone: nothing to transcript or delete, so just
+        // close the record so it stops showing as open.
+        console.warn(
+          `⚠️ Force-close: channel ${ticket.channel_id} not found — marking ticket ${ticket.id} closed.`
+        );
+        await dbRun("UPDATE tickets SET status = 'closed' WHERE id = ?", [
+          ticket.id,
+        ]);
+        return res.json({
+          message: "Ticket channel was already gone; ticket marked closed.",
+        });
+      }
+
+      console.log(
+        `🛑 Dashboard force-close of ticket ${ticket.id} requested by ${req.user.username} (${req.user.id}).`
+      );
+
+      const result = await closeTicket({
+        ticketChannel,
+        closedBy: { id: req.user.id, username: req.user.username },
+        closureReason: "Forced closure via dashboard",
+        skipPermissionCheck: true, // moderator already verified by middleware
+        awaitDeletion: false, // transcript now, channel removal in background
+      });
+
+      switch (result) {
+        case "closed":
+          return res.json({
+            message:
+              "Ticket force-closed. The channel will be removed shortly.",
+          });
+        case "already-closing":
+          return res
+            .status(409)
+            .json({ message: "This ticket is already being closed." });
+        case "wrong-category":
+          return res.status(400).json({
+            message: "That channel isn't in the ticket category — not closed.",
+          });
+        case "not-registered":
+          return res.status(404).json({ message: "Ticket not found." });
+        default:
+          return res.status(500).json({
+            message:
+              "Could not close the ticket (the transcript failed to save). Nothing was deleted — check the error log.",
+          });
+      }
+    } catch (error) {
+      console.error("❌ Uncaught error in force-close:", error);
+      return res
+        .status(500)
+        .json({ message: "Unhandled server error during force close." });
+    }
   }
-});
+);
 
 //helper functions
 
-// Promisified wrappers around the single shared sqlite3 connection (owned by
-// ./database, imported as `db`). They log centrally so a failed write is never
-// silent. The idle-check awaits them so state is committed before the loop
-// continues / the next tick reads it.
-function dbAll(sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.all(sql, params, (err, rows) => {
-      if (err) {
-        console.error("❌ dbAll failed:", err.message, "| SQL:", sql);
-        return reject(err);
-      }
-      resolve(rows);
-    });
-  });
-}
-
-function dbRun(sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.run(sql, params, function (err) {
-      if (err) {
-        console.error("❌ dbRun failed:", err.message, "| SQL:", sql);
-        return reject(err);
-      }
-      resolve(this);
-    });
-  });
-}
+// (dbGet/dbAll/dbRun come from ./database — promisified wrappers around the
+// single shared sqlite3 connection that log centrally, so a failed write is
+// never silent. The idle-check awaits them so state is committed before the
+// loop continues / the next tick reads it.)
 
 // Reminder state machine: reminder_stage ∈ none → reminded → final.
 //   none     — no reminder outstanding; send one once idle ≥ 30 min.
@@ -1341,60 +1225,48 @@ async function checkIdleTickets(client) {
 }
 
 // Run the check every 2 minutes so the 30-minute thresholds are honored
-// promptly (within ~2 min instead of ~5).
+// promptly (within ~2 min instead of ~5). Startup also finishes any "closed"
+// ticket whose channel was never deleted (e.g. the bot restarted while that
+// deletion was still waiting in the anti-nuke queue).
 client.once("ready", async () => {
-  console.log(`✅ Logged in as ${client.user.tag}`);
-
   // Call it once immediately on startup
   checkIdleTickets(client);
 
   // Then run it every 2 minutes
   idleInterval = setInterval(() => checkIdleTickets(client), 2 * 60 * 1000);
+
+  // Let the channel cache settle, then finish any leftover closes.
+  setTimeout(() => {
+    reconcileClosedTickets(client).catch((e) =>
+      console.error("❌ Startup ticket reconciliation failed:", e)
+    );
+  }, 15 * 1000);
 });
 
-// ✅ Fetch All Messages from a Channel
-async function fetchAllMessages(channel) {
-  try {
-    let messages = [];
-    let lastMessageId = null;
-
-    while (true) {
-      try {
-        // ✅ Fetch messages in batches of 100 (Discord limit)
-        const fetchedMessages = await channel.messages.fetch({
-          limit: 100,
-          ...(lastMessageId && { before: lastMessageId }),
-        });
-
-        if (fetchedMessages.size === 0) break; // ✅ Stop if no more messages
-        messages.push(...fetchedMessages.values());
-        lastMessageId = fetchedMessages.last()?.id; // ✅ Prevents possible errors if last() is null
-      } catch (fetchError) {
-        console.error("❌ Error fetching messages from channel:", fetchError);
-        break; // Stop fetching on error to avoid infinite loops
-      }
-    }
-
-    return messages.reverse(); // ✅ Ensure chronological order
-  } catch (error) {
-    console.error("❌ Critical error in fetchAllMessages function:", error);
-    return []; // ✅ Return empty array to prevent breaking other logic
-  }
-}
-
-// ✅ Ensure User is Authenticated (Middleware)
+// ✅ Ensure User is Authenticated (Middleware). Page requests are redirected to
+// the Discord login; API-style requests (POST/DELETE, or anything asking for
+// JSON) get a 401 instead, since a fetch() can't usefully follow that redirect.
 function ensureAuthenticated(req, res, next) {
   try {
-    console.log("🔍 Checking Authentication:", req.isAuthenticated());
-
     if (req.isAuthenticated()) {
       return next();
     }
 
+    const wantsJson =
+      req.method !== "GET" ||
+      (req.headers.accept || "").includes("application/json");
+    if (wantsJson) {
+      return res.status(401).json({
+        message: "You are not logged in. Refresh the page and sign in again.",
+      });
+    }
+
     // Prevent storing `/auth/discord` itself as returnTo to avoid infinite loop
     if (req.originalUrl !== "/auth/discord") {
-      res.cookie("returnTo", req.originalUrl, { httpOnly: true });
-      console.log("✅ Storing returnTo in cookie:", req.originalUrl);
+      res.cookie("returnTo", req.originalUrl, {
+        httpOnly: true,
+        sameSite: "lax",
+      });
     }
 
     res.redirect("/auth/discord");
@@ -1404,99 +1276,30 @@ function ensureAuthenticated(req, res, next) {
   }
 }
 
-// ✅ Function to Refresh Expired Tokens (with error handling)
-async function refreshDiscordTokenIfNeeded(user) {
-  try {
-    if (!user.expiresAt || Date.now() < user.expiresAt) {
-      return null; // Token is still valid
-    }
-
-    console.log("🔄 Refreshing Discord OAuth token...");
-
-    const params = new URLSearchParams();
-    params.append("client_id", process.env.DISCORD_CLIENT_ID);
-    params.append("client_secret", process.env.DISCORD_CLIENT_SECRET);
-    params.append("grant_type", "refresh_token");
-    params.append("refresh_token", user.refreshToken);
-
-    const response = await fetch("https://discord.com/api/v10/oauth2/token", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: params,
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error("❌ Failed to refresh token:", errorText);
-      return null;
-    }
-
-    const tokenData = await response.json();
-
-    // ✅ Update session with new token
-    user.accessToken = tokenData.access_token;
-    user.refreshToken = tokenData.refresh_token;
-    user.expiresAt = Date.now() + tokenData.expires_in * 1000;
-
-    console.log("✅ Token successfully refreshed!");
-    return user.accessToken;
-  } catch (error) {
-    console.error("❌ Error in refreshDiscordTokenIfNeeded:", error);
-    return null;
-  }
-}
-
-// Middleware: Fetch and Validate User Roles
+// ✅ Middleware: only moderators (see roles.js) may continue. The role is
+// checked against the bot's own view of the server, and ANY failure to confirm
+// it denies access — the old version let people through whenever the Discord
+// lookup failed, which included everyone who isn't in this server.
 async function checkModeratorRole(req, res, next) {
   try {
-    const user = req.user;
-
-    if (!user || !user.accessToken) {
-      console.warn(
-        "⚠️ User session missing or expired, redirecting to login..."
-      );
-      req.logout(() => {}); // Ensure logout before redirect
-      return res.redirect("/auth/discord");
+    if (!req.user) {
+      if (req.method === "GET") return res.redirect("/auth/discord");
+      return res.status(401).json({ message: "You are not logged in." });
     }
 
-    // ✅ Attempt to refresh token if expired
-    const newAccessToken = await refreshDiscordTokenIfNeeded(user);
-    if (newAccessToken) {
-      user.accessToken = newAccessToken;
+    if (await isModeratorUserId(req.user.id)) {
+      return next();
     }
 
-    // ✅ Fetch user's guild membership
-    const guildResponse = await fetch(
-      `https://discord.com/api/v10/users/@me/guilds/${process.env.GUILD_ID}/member`,
-      {
-        headers: { Authorization: `Bearer ${user.accessToken}` },
-      }
+    console.warn(
+      `⚠️ Dashboard access denied for ${req.user.username} (${req.user.id}) — not a moderator.`
     );
-
-    if (!guildResponse.ok) {
-      console.warn(
-        "⚠️ Failed to verify Discord membership. Skipping moderator check."
-      );
-      return next(); // Instead of redirecting, continue without moderator privileges
-    }
-
-    const guildMember = await guildResponse.json();
-    const userRoles = guildMember.roles || [];
-    const allowedRoles = [
-      process.env.TICKET_MODERATOR_ROLE,
-      process.env.ELDEN_MODERATOR,
-      process.env.ELDEN_ENFORCER,
-    ];
-
-    if (!userRoles.some((role) => allowedRoles.includes(role))) {
-      console.warn("⚠️ User does not have an allowed role. Access denied.");
-      return res.status(403).send("Forbidden: You do not have access.");
-    }
-
-    next();
+    return res.status(403).send("Forbidden: You do not have access.");
   } catch (error) {
     console.error("❌ Error checking moderator role:", error);
-    return next(); // Prevent redirect loop
+    return res
+      .status(500)
+      .send("Internal Server Error: could not verify access.");
   }
 }
 
@@ -1506,7 +1309,7 @@ async function waitForBotReady() {
     if (client.isReady()) return true; // ✅ If already ready, return immediately
 
     console.log("⏳ Waiting for bot to be ready...");
-    await readyPromise; // ✅ Waits for `client.js` to confirm bot readiness
+    await readyPromise; // ✅ Resolves when the bot is logged in and ready
     console.log("✅ Bot is now ready!");
     return true;
   } catch (error) {
@@ -1515,5 +1318,5 @@ async function waitForBotReady() {
   }
 }
 
-// ✅ Log errors
-client.on("error", (error) => logToFile(`❌ Bot error: ${error}`));
+// ✅ Log errors (console.error also lands in the rotated error.log + live feed)
+client.on("error", (error) => console.error("❌ Bot error:", error));

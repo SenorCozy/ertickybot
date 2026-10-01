@@ -1,5 +1,6 @@
 const { SlashCommandBuilder, PermissionsBitField } = require("discord.js");
 const { scheduleDeletion, formatEta } = require("../channelDeletionQueue");
+const { isModerator } = require("../roles");
 
 require("dotenv").config();
 
@@ -22,16 +23,8 @@ module.exports = {
         interaction.user.id
       );
 
-      const allowedRoles = [
-        process.env.ELDER_TICKET_MODERATOR_ROLE,
-        process.env.TICKET_MODERATOR_ROLE,
-        process.env.ELDEN_MODERATOR,
-        process.env.ELDEN_ENFORCER,
-      ];
-
-      const hasRequiredRole = guildMember.roles.cache.some((role) =>
-        allowedRoles.includes(role.id)
-      );
+      // Ticket Moderators, Elder Ticket Moderators, Elden Moderators, Enforcers (roles.js)
+      const hasRequiredRole = isModerator(guildMember);
 
       if (!hasRequiredRole) {
         return interaction.reply({
