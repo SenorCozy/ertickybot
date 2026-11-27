@@ -9,7 +9,7 @@ const { SlashCommandBuilder } = require("discord.js");
 const store = require("../rep/repStore");
 const { syncRankRoles, rankFor, nextRank, pendingRoleChanges } = require("../rep/repRoles");
 const { RANKS, ROLE_MIN_GAP_MS } = require("../rep/config");
-const { isModerator } = require("../roles");
+const { canManageRep } = require("../roles");
 const { formatEta } = require("../channelDeletionQueue");
 
 const userOpt = (o) => o.setName("user").setDescription("The member").setRequired(true);
@@ -17,7 +17,7 @@ const userOpt = (o) => o.setName("user").setDescription("The member").setRequire
 module.exports = {
   data: new SlashCommandBuilder()
     .setName("rep")
-    .setDescription("Reputation tools (moderators)")
+    .setDescription("Reputation tools (Ticket Handlers, Moderators, Enforcers)")
     .addSubcommand((s) =>
       s
         .setName("import")
@@ -52,8 +52,8 @@ module.exports = {
     await interaction.deferReply({ flags: 64 });
     const reply = (content) => interaction.editReply({ content, allowedMentions: { parse: [] } });
 
-    if (!isModerator(interaction.member)) {
-      return reply("❌ Only moderators can use /rep.");
+    if (!canManageRep(interaction.member)) {
+      return reply("❌ Only Ticket Handlers, Moderators and Enforcers can use /rep.");
     }
 
     const sub = interaction.options.getSubcommand();

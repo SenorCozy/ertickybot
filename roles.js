@@ -40,6 +40,11 @@ const canWorkTickets = (member) => isHelper(member) || isModerator(member);
 // Claim tickets: helpers and staff mods (Elder alone does not claim).
 const canClaimTickets = (member) => isHelper(member) || isStaffMod(member);
 
+// Reputation staff powers (/rep commands, giving rep in any ticket, skipping
+// the 24h limit, undoing anyone's rep): Ticket Handlers (TICKET_MODERATOR_ROLE),
+// Elden Moderators and Enforcers. Owner's choice: Elder alone is not included.
+const canManageRep = isStaffMod;
+
 // Web dashboard (tickets, transcripts, logs, force-close): any moderator.
 const canUseDashboard = isModerator;
 
@@ -51,4 +56,5 @@ module.exports = {
   canWorkTickets,
   canClaimTickets,
   canUseDashboard,
+  canManageRep,
 };

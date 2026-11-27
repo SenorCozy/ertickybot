@@ -2,7 +2,8 @@
 // telling people what happened, finalizing on close, and the Undo button.
 //
 // Where rep can be given:
-//   • open ticket channels — by the ticket opener or any moderator. The rep is
+//   • open ticket channels — by the ticket opener or rep staff (Ticket Handlers, Moderators,
+//     Enforcers — roles.js canManageRep). The rep is
 //     PENDING until the ticket closes (so it can still be undone), then final.
 //   • the rep-points channel (REP_CHANNEL_ID) — by anyone; counts immediately.
 // Who can receive it: Active Helpers only, and in a ticket only helpers who
@@ -19,7 +20,7 @@ const {
   FINAL_UNDO_WINDOW_MS,
   CONFIRM_EMOJI,
 } = require("./config");
-const { isHelper, isModerator } = require("../roles");
+const { isHelper, canManageRep } = require("../roles");
 const { dbGet } = require("../database");
 
 const isRepChannel = (channelId) => channelId === REP_CHANNEL_ID();
@@ -86,7 +87,7 @@ async function handleRepMessage(message, ticket) {
   const giverId = message.author.id;
   const giverMember =
     message.member || (await message.guild.members.fetch(giverId).catch(() => null));
-  const giverIsMod = isModerator(giverMember);
+  const giverIsMod = canManageRep(giverMember);
   const giverAllowed = source === "rep_channel" || giverId === ticket.user_id || giverIsMod;
 
   if (targets.length === 0) {
@@ -126,7 +127,7 @@ async function handleRepMessage(message, ticket) {
       if (resolved.some((r) => r.isHelper && r.id !== giverId)) {
         await safeReply(message, {
           content:
-            "🚫 Only the person who opened this ticket (or a moderator) can give rep here — no rep was recorded.",
+            "🚫 Only the person who opened this ticket (or a Ticket Handler, Moderator or Enforcer) can give rep here — no rep was recorded.",
         });
       }
       return;
@@ -301,16 +302,16 @@ async function handleUndoButton(interaction) {
   if (event.status === "revoked") return reply("ℹ️ That rep was already undone.");
 
   const actorId = interaction.user.id;
-  const actorIsMod = isModerator(interaction.member);
+  const actorIsMod = canManageRep(interaction.member);
   if (actorId !== event.giver_id && actorId !== event.receiver_id && !actorIsMod) {
-    return reply("❌ Only the person who gave this rep, the helper who received it, or a moderator can undo it.");
+    return reply("❌ Only the person who gave this rep, the helper who received it, or a Ticket Handler, Moderator or Enforcer can undo it.");
   }
   if (
     event.status === "final" &&
     !actorIsMod &&
     Date.now() - new Date(event.created_at).getTime() > FINAL_UNDO_WINDOW_MS
   ) {
-    return reply("⏳ This rep already counts and is more than 24 hours old — please ask a moderator to remove it.");
+    return reply("⏳ This rep already counts and is more than 24 hours old — please ask a Ticket Handler, Moderator or Enforcer to remove it.");
   }
 
   const before = event.status === "final" ? await store.getTotal(event.receiver_id) : null;

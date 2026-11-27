@@ -316,7 +316,7 @@ sq("flow: only the opener or a moderator can give rep in a ticket", async () => 
   const w = world({ members: baseMembers(), history: [OPENER, H1, RANDO], ticket: T() });
   const a = w.send(RANDO, `thanks ${at(H1)}`);
   await service.handleRepMessage(a.msg, w.ticket);
-  assert.match(text(a.replies), /Only the person who opened this ticket \(or a moderator\)/);
+  assert.match(text(a.replies), /Only the person who opened this ticket \(or a Ticket Handler, Moderator or Enforcer\)/);
   assert.strictEqual((await store.getSummary(H1)).pending, 0);
 
   const b = w.send(MOD, `thanks ${at(H1)}`);

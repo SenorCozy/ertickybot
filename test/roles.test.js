@@ -45,6 +45,14 @@ test("Enforcer counts as a staff mod (needed for /remove)", () => {
   assert.strictEqual(roles.isStaffMod(member("R_ENF")), true);
 });
 
+test("POLICY: rep staff powers (/rep, give rep in any ticket, undo) = Ticket Handlers, Elden Mods, Enforcers — not Elder alone, not helpers", () => {
+  for (const r of ["R_TMOD", "R_EMOD", "R_ENF"]) {
+    assert.strictEqual(roles.canManageRep(member(r)), true, r);
+  }
+  assert.strictEqual(roles.canManageRep(member("R_ELDER")), false);
+  assert.strictEqual(roles.canManageRep(member("R_HELP")), false);
+});
+
 test("a missing/blank env var never matches everyone", () => {
   const saved = process.env.ELDEN_ENFORCER;
   delete process.env.ELDEN_ENFORCER;
