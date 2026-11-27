@@ -18,6 +18,7 @@ require("dotenv").config();
 const fs = require("fs");
 const path = require("path");
 const { REST, Routes } = require("discord.js");
+const { RANKS } = require("../rep/config");
 
 const args = process.argv.slice(2);
 const APPLY = args.includes("--apply");
@@ -64,6 +65,33 @@ function matchName(name, members) {
   return { status: "not-found" };
 }
 
+// Several members share a name (e.g. two "Gizmo"s). The real helper should
+// already hold the rank role for their rep (from the old bot) or the Active
+// Helper role, so narrow the candidates step by step and stop as soon as one
+// person is left. Steps that would rule out everyone are skipped.
+function breakTie(candidates, name, rep) {
+  const helperRole = process.env.ACTIVE_HELPER_ROLE;
+  const expected = RANKS.find((r) => rep >= r.min);
+  const steps = [];
+  if (expected) steps.push([`has the ${expected.name} role`, (m) => m.roles.includes(expected.roleId)]);
+  if (helperRole) steps.push(["has the Active Helper role", (m) => m.roles.includes(helperRole)]);
+  steps.push([
+    "name matches with the same capitals",
+    (m) => [m.nick, m.user.global_name, m.user.username].includes(name),
+  ]);
+
+  let pool = candidates;
+  const why = [];
+  for (const [reason, keep] of steps) {
+    const narrowed = pool.filter(keep);
+    if (narrowed.length === 0) continue;
+    pool = narrowed;
+    why.push(reason);
+    if (pool.length === 1) return { member: pool[0], why: why.join(", ") };
+  }
+  return null;
+}
+
 const label = (m) =>
   `${m.nick || m.user.global_name || m.user.username} (@${m.user.username}, ${m.user.id})`;
 
@@ -107,7 +135,11 @@ const label = (m) =>
         how = "id, not in server";
       }
     } else {
-      const r = matchName(e.name, members);
+      let r = matchName(e.name, members);
+      if (r.status === "ambiguous") {
+        const pick = breakTie(r.candidates, e.name, e.rep);
+        if (pick) r = { status: "ok", member: pick.member, how: `tie-break: ${pick.why}` };
+      }
       if (r.status !== "ok") {
         const extra =
           r.status === "ambiguous"
@@ -132,7 +164,7 @@ const label = (m) =>
 
   console.log(`Matched ${resolved.length} of ${entries.length}:`);
   for (const r of resolved) {
-    const note = r.how === "partial" ? "  ← partial name match, double-check" : r.how.includes("not in") ? "  (left the server)" : "";
+    const note = r.how === "partial" ? "  ← partial name match, double-check" : r.how.startsWith("tie-break") ? `  ← ${r.how}; double-check` : r.how.includes("not in") ? "  (left the server)" : "";
     console.log(`  ✓ ${String(r.rep).padStart(5)}  ${r.display} (${r.id})  from ${r.source}${note}`);
   }
   if (problems.length) {
