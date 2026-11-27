@@ -382,6 +382,58 @@ function initializeTables() {
       }
     );
 
+    // ✅ Reputation (took over from the old Reputation Bot — see rep/).
+    // rep_events: every rep given here. status: pending (open ticket, can
+    // still be undone) → final (counts) | revoked (undone). Manual moderator
+    // adjustments are final events with kind='manual' and a +/- amount.
+    db.run(
+      `CREATE TABLE IF NOT EXISTS rep_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        receiver_id TEXT NOT NULL,
+        giver_id TEXT NOT NULL,
+        amount INTEGER NOT NULL DEFAULT 1,
+        kind TEXT NOT NULL,
+        source TEXT NOT NULL,
+        status TEXT NOT NULL,
+        guild_id TEXT,
+        channel_id TEXT,
+        message_id TEXT,
+        ticket_id INTEGER,
+        reason TEXT,
+        created_at TEXT NOT NULL,
+        finalized_at TEXT,
+        revoked_by TEXT,
+        revoked_at TEXT
+      )`,
+      (err) => {
+        if (err) console.error("❌ Error creating 'rep_events' table:", err);
+      }
+    );
+    // Totals carried over from the old Reputation Bot (set with /rep import).
+    db.run(
+      `CREATE TABLE IF NOT EXISTS rep_baseline (
+        user_id TEXT PRIMARY KEY,
+        amount INTEGER NOT NULL,
+        set_by TEXT,
+        set_at TEXT,
+        note TEXT
+      )`,
+      (err) => {
+        if (err) console.error("❌ Error creating 'rep_baseline' table:", err);
+      }
+    );
+    // Last known display name, so leaderboards can show people who left.
+    db.run(
+      `CREATE TABLE IF NOT EXISTS rep_names (
+        user_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        updated_at TEXT
+      )`,
+      (err) => {
+        if (err) console.error("❌ Error creating 'rep_names' table:", err);
+      }
+    );
+
     // Indexes for the lookups the bot does constantly. Without these,
     // viewing one transcript scanned the entire transcript_messages table, and
     // every ticket lookup scanned all tickets. IF NOT EXISTS makes this a no-op
@@ -391,6 +443,13 @@ function initializeTables() {
       "CREATE INDEX IF NOT EXISTS idx_tickets_channel_id ON tickets(channel_id)",
       "CREATE INDEX IF NOT EXISTS idx_tickets_user_status ON tickets(user_id, status)",
       "CREATE INDEX IF NOT EXISTS idx_transcripts_closed_at ON transcripts(closed_at)",
+      "CREATE INDEX IF NOT EXISTS idx_rep_events_receiver ON rep_events(receiver_id, status)",
+      "CREATE INDEX IF NOT EXISTS idx_rep_events_pair ON rep_events(giver_id, receiver_id, created_at)",
+      "CREATE INDEX IF NOT EXISTS idx_rep_events_channel ON rep_events(channel_id, status)",
+      "CREATE INDEX IF NOT EXISTS idx_rep_events_created ON rep_events(created_at)",
+      // A message can rep the same person only once, even if Discord delivers
+      // the message event twice.
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_rep_events_msg_receiver ON rep_events(message_id, receiver_id) WHERE message_id IS NOT NULL",
     ];
     for (const sql of indexes) {
       db.run(sql, (err) => {

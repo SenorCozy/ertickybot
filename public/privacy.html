@@ -44,7 +44,7 @@
 <body>
   <div class="container">
     <h1>Privacy Policy</h1>
-    <div class="updated">Elden Ring Ticket Bot · Last updated 16 July 2026</div>
+    <div class="updated">Elden Ring Ticket Bot · Last updated 27 November 2026</div>
 
     <p>This Privacy Policy explains what information the <strong>Elden Ring Ticket Bot</strong> ("the Bot", "we", "us") collects when you use it inside our Discord community, how that information is used, and the choices you have. By using the Bot's features you agree to the practices described here.</p>
 
@@ -54,7 +54,8 @@
       <li><strong>Discord identifiers.</strong> Your Discord user ID and username, so tickets and transcripts can be attributed to the right person.</li>
       <li><strong>Ticket content.</strong> When a support ticket is closed, the messages sent in that ticket channel — including their text, author, and timestamps — are saved as a transcript for staff record-keeping.</li>
       <li><strong>Ticket metadata.</strong> The platform you select (PlayStation, PC, Xbox), which helper claimed the ticket, open/close times, ticket status, and the stated closure reason.</li>
-      <li><strong>Limited message reading.</strong> To power the "thank a helper" reputation prompt, the Bot reads messages in the server to detect thank-you phrases that mention another member. This check runs in memory at the moment a message is sent and is not stored separately.</li>
+      <li><strong>Limited message reading.</strong> To power the "thank a helper" reputation system, the Bot reads messages in ticket channels and the reputation channel to detect thank-you phrases that mention or reply to a helper. The message text itself is not stored by this check.</li>
+      <li><strong>Reputation records.</strong> When a helper receives reputation, the Bot records who gave it, who received it, when, and where (channel and message ID — not the message text), plus any reputation totals carried over from the community's previous reputation bot. These records power the leaderboard, reputation history and rank roles, and are visible to server members through the Bot's commands.</li>
       <li><strong>Aggregate statistics.</strong> Counts such as the number of unique ticket users and tickets opened per platform, used only for community statistics.</li>
       <li><strong>Staff dashboard sign-in.</strong> If you are a moderator and log in to the Bot's web dashboard, we use Discord's OAuth (scope: <code>identify</code> only) to learn your Discord user ID and username. Whether you are a moderator is then checked by the Bot against your roles in our server. We do not store your OAuth tokens. A login session (your user ID and username) is kept for up to 1 day so you don't have to sign in repeatedly.</li>
     </ul>
@@ -66,6 +67,7 @@
       <li>To keep transcripts of closed tickets for moderation and quality purposes.</li>
       <li>To verify that only authorized moderators can use administrative commands and the web dashboard.</li>
       <li>To display community statistics.</li>
+      <li>To track helper reputation, show leaderboards and reputation history, and assign reputation rank roles.</li>
     </ul>
 
     <h2>3. How message content is handled</h2>

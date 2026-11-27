@@ -43,6 +43,12 @@ const {
   closeTicket,
   reconcileClosedTickets,
 } = require("./ticketCloser");
+const {
+  isRepChannel,
+  handleRepMessage,
+  finalizeChannelReps,
+  sweepPendingReps,
+} = require("./rep/repService");
 
 // Remove all existing listeners for the interactionCreate event
 client.removeAllListeners("interactionCreate");
@@ -177,93 +183,16 @@ const readyPromise = new Promise((resolve) => {
 
 client.isBotReady = () => isBotReady;
 
-// Rep-detection tuning. A separate reputation bot actually records reps by
-// reacting with ✅; this bot only offers an "Undo Rep" prompt afterward. The
-// ✅ gate is the real arbiter, so this pre-filter is intentionally generous:
-// `thank\w*` catches thank/thanks/thankyou/thanku/thankful/thanking (no
-// non-gratitude word starts with "thank"), the abbreviations are explicit so
-// tysm/tyvm work, and bare `ty` only matches as a whole word (never inside
-// pretty/party/type/city).
-const REP_PHRASE_REGEX = /\b(?:thank\w*|thanx|thnx|thx|tysm|tyvm|tyty|ty)\b/i;
-const REP_CONFIRM_EMOJI = "✅";
-// The reputation bot reacts ✅ at an unpredictable latency (longer for double
-// reps, since it does more work and is itself rate-limited). A single fixed
-// check loses that race, so poll instead: first look after START, then every
-// INTERVAL, give up after MAX. The prompt fires exactly once per message.
-const REP_POLL_START_MS = 2000;
-const REP_POLL_INTERVAL_MS = 3000;
-const REP_POLL_MAX_MS = 24000;
-const repHandledMessageIds = new Set();
-
-async function pollForRepReaction(message, mentionCount) {
-  const deadline = Date.now() + REP_POLL_MAX_MS;
-  let attempt = 0;
-
-  await new Promise((r) => setTimeout(r, REP_POLL_START_MS));
-
-  while (Date.now() <= deadline) {
-    attempt++;
-    if (repHandledMessageIds.has(message.id)) return;
-
-    try {
-      const fresh = await message.channel.messages.fetch(message.id);
-      const hasRep = fresh.reactions.cache.has(REP_CONFIRM_EMOJI);
-      console.log(`🔎 Rep poll #${attempt} msg=${message.id}: ✅=${hasRep}`);
-
-      if (hasRep) {
-        try {
-          const undoRepButton = new ActionRowBuilder().addComponents(
-            new ButtonBuilder()
-              .setCustomId(`undo_rep_${message.id}`)
-              .setLabel("Undo Rep")
-              .setStyle(ButtonStyle.Danger)
-          );
-
-          if (mentionCount === 1) {
-            await message.reply({
-              content: `🔍 **Did you mean to give rep?** If not, click below to undo it.`,
-              components: [undoRepButton],
-            });
-          } else {
-            await message.reply({
-              content: `⚠️ **Did you mean to give rep to more than one player?**\nMost tickets are only eligible for one rep per person per ticket unless this is a specific \`!doubles\` DLC boss or at handler discretion.\n\nClick the button below to remove the rep if needed.`,
-              components: [undoRepButton],
-            });
-          }
-
-          repHandledMessageIds.add(message.id);
-          if (repHandledMessageIds.size > 500) repHandledMessageIds.clear();
-          console.log(
-            `🟢 Rep prompt sent for msg=${message.id} (poll #${attempt}).`
-          );
-          return;
-        } catch (replyErr) {
-          console.error(
-            `❌ Rep prompt reply failed msg=${message.id}: ${
-              replyErr.message || replyErr
-            } — will retry.`
-          );
-        }
-      }
-    } catch (fetchErr) {
-      console.error(
-        `❌ Rep poll #${attempt} fetch error msg=${message.id}: ${
-          fetchErr.message || fetchErr
-        }`
-      );
-    }
-
-    if (Date.now() + REP_POLL_INTERVAL_MS > deadline) break;
-    await new Promise((r) => setTimeout(r, REP_POLL_INTERVAL_MS));
-  }
-
-  console.log(
-    `⌛ Rep poll gave up for msg=${message.id} after ${attempt} checks (no ✅ within ${REP_POLL_MAX_MS}ms).`
-  );
-}
-
 client.on("messageCreate", async (message) => {
   if (message.author.bot || !message.guild) return;
+
+  // The rep-points channel: rep given there counts right away (rep/repService).
+  if (isRepChannel(message.channel.id)) {
+    handleRepMessage(message, null).catch((e) =>
+      console.error("❌ Rep handling failed (rep channel):", e)
+    );
+    return;
+  }
 
   // Cheap pre-filter: tickets only live in TICKET_CATEGORY_ID, so don't hit
   // the database for every message sent anywhere else in the server.
@@ -297,37 +226,20 @@ client.on("messageCreate", async (message) => {
         );
       }
 
-      // ✅ Rep detection — see REP_* constants above.
-      const hasThankYou = REP_PHRASE_REGEX.test(message.content);
-      // Bots can't be repped, and you can't rep yourself — exclude both so the
-      // single-vs-multiple wording reflects the real targets.
-      const humanMentions = message.mentions.users.filter(
-        (u) => !u.bot && u.id !== message.author.id
+      // ⭐ Reputation: thanks + @mention / reply to a helper (rep/repService).
+      // Recorded as pending; becomes final when the ticket closes.
+      handleRepMessage(message, ticket).catch((e) =>
+        console.error("❌ Rep handling failed (ticket):", e)
       );
-      const mentionCount = humanMentions.size;
-
-      if (hasThankYou && mentionCount > 0) {
-        // Message text is intentionally NOT logged (privacy policy: message
-        // content is only stored in transcripts).
-        console.log(
-          `🔵 Possible rep detected (mentions=${mentionCount}, msg=${message.id})`
-        );
-
-        if (repHandledMessageIds.has(message.id)) {
-          console.log(
-            `↩️ Rep msg ${message.id} already handled — skipping duplicate.`
-          );
-        } else {
-          pollForRepReaction(message, mentionCount).catch((e) =>
-            console.error(
-              `❌ Rep poll crashed for msg=${message.id}:`,
-              e.message || e
-            )
-          );
-        }
-      }
     }
   );
+});
+
+// A ticket channel deleted any other way (/delete, by hand) still makes its
+// pending rep count. Idempotent with the finalize inside closeTicket.
+client.on(Events.ChannelDelete, (channel) => {
+  if (!channel.guild) return;
+  finalizeChannelReps(channel.guild, channel.id).catch(() => {});
 });
 
 client.on(Events.GuildMemberRemove, async (member) => {
@@ -1240,6 +1152,8 @@ client.once("ready", async () => {
     reconcileClosedTickets(client).catch((e) =>
       console.error("❌ Startup ticket reconciliation failed:", e)
     );
+    // Pending rep from tickets that closed while the bot was offline.
+    sweepPendingReps(client);
   }, 15 * 1000);
 });
 

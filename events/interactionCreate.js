@@ -7,6 +7,7 @@ const {
 require("dotenv").config();
 const { closeTicket } = require("../ticketCloser");
 const { buildTicketOverwrites } = require("../ticketPermissions");
+const { handleRepButton } = require("../rep/repButtons");
 const {
   canWorkTickets,
   canClaimTickets,
@@ -219,7 +220,10 @@ module.exports = {
       else if (interaction.isButton()) {
         console.log(`🟡 Handling button interaction: ${interaction.customId}`);
 
-        if (interaction.customId === "create_ticket") {
+        // ⭐ Reputation buttons (Undo, leaderboard/log paging) — rep/repButtons.js
+        if (interaction.customId.startsWith("rep:")) {
+          await handleRepButton(interaction);
+        } else if (interaction.customId === "create_ticket") {
           // ACK right away; then render the platform picker with editReply
           await safeDeferReply(interaction, { flags: 64 });
           await promptPlatformSelection(interaction); // must use editReply inside
@@ -777,6 +781,9 @@ module.exports = {
         }
 
         // Handle undo rep/remove rep button
+        // Legacy: Undo buttons on prompts posted before the bot tracked rep
+        // itself (they delete the thanks message so the OLD Reputation Bot drops
+        // its rep). New prompts use rep:undo:<id> above.
         else if (interaction.customId.startsWith("undo_rep_")) {
           console.log("🔴 Undo Rep button clicked");
           // Ephemeral: refusals/errors stay private to the person who clicked

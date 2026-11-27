@@ -24,6 +24,7 @@ const { dbGet, dbAll, dbRun, saveTranscript } = require("./database");
 const { encryptText } = require("./crypto");
 const { scheduleDeletion, formatEta } = require("./channelDeletionQueue");
 const { canWorkTickets } = require("./roles");
+const { finalizeChannelReps } = require("./rep/repService");
 
 // Channel IDs currently mid-close, so a duplicate close (e.g. the user clicks
 // "I don't need help" the same instant a helper submits the close modal) can't
@@ -292,6 +293,13 @@ async function closeTicket({
       `📜 Wrote transcript ${transcriptId} (${formatted.length} messages) for ticket id=${ticket.id}.`
     );
 
+    // The ticket is now on record: rep given in it becomes final and rank roles
+    // are updated (rep/repService). Never blocks or fails the close.
+    const repReceivers = await finalizeChannelReps(
+      ticketChannel.guild,
+      ticketChannelId
+    );
+
     // --- 3. log embed + mark closed ---
     const transcriptUrl = `${process.env.TRANSCRIPT_BASE_URL}/${transcriptId}`;
     const formatTimestamp = (iso) =>
@@ -314,6 +322,13 @@ async function closeTicket({
         {
           name: "📅 Date Closed",
           value: formatTimestamp(closedAtIso),
+          inline: true,
+        },
+        {
+          name: "⭐ Rep Awarded",
+          value: repReceivers.length
+            ? repReceivers.map((id) => `<@${id}>`).join(", ").slice(0, 1000)
+            : "None",
           inline: true,
         }
       );
