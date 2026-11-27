@@ -178,7 +178,11 @@ const label = (m) =>
   }
 
   const store = require("../rep/repStore");
-  const { closeDatabase } = require("../database");
+  const { closeDatabase, ensureRepTables } = require("../database");
+  if (typeof ensureRepTables !== "function") {
+    throw new Error("database.js on this server is the old version — upload the new database.js (and the rest of the rep update) first.");
+  }
+  await ensureRepTables(); // never race the startup table creation
   let written = 0, skipped = 0;
   for (const r of resolved) {
     const existing = await store.getSummary(r.id);
