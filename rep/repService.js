@@ -75,12 +75,8 @@ async function handleRepMessage(message, ticket) {
   const source = ticket ? "ticket" : "rep_channel";
   if (!ticket && !isRepChannel(message.channel.id)) return;
 
-  let replyAuthorId = null;
-  if (message.reference?.messageId) {
-    const ref = await message.fetchReference().catch(() => null);
-    replyAuthorId = ref?.author?.id || null;
-  }
-  const targets = extractTargets(message.content, replyAuthorId).filter(
+  // Only @mentions count (replying to someone's message does not).
+  const targets = extractTargets(message.content).filter(
     (t) => t.id !== message.client?.user?.id
   );
 
@@ -103,7 +99,7 @@ async function handleRepMessage(message, ticket) {
     }
     return safeReply(message, {
       content:
-        "💡 **Want to give rep?** @mention the helper in your thanks, or reply to one of their messages with your thanks.",
+        "💡 **Want to give rep?** Say thanks and @mention the helper's name in the same message (replying to them doesn't count).",
     });
   }
 
@@ -158,7 +154,7 @@ async function handleRepMessage(message, ticket) {
         kind: r.kind,
         isBot: r.isBot,
         isHelper: r.isHelper,
-        participated: r.kind === "reply" || !!participants?.has(r.id),
+        participated: !!participants?.has(r.id),
         recentRepAt: recent ? recent.created_at : null,
       });
     }

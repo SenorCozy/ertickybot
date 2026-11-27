@@ -27,17 +27,14 @@ test("thanks detection: thank*/ty/thx etc., but not words that merely contain 't
   for (const s of ["pretty good", "party time", "type it", "city", "nice"]) assert.ok(!hasThanks(s), s);
 });
 
-test("targets: @mentions in order (no duplicates) plus the replied-to author", () => {
-  const t = extractTargets("thanks <@111111111111111111> and <@!222222222222222222> <@111111111111111111>", "333333333333333333");
+test("targets: only @mentions in the text, in order, no duplicates", () => {
+  const t = extractTargets("thanks <@111111111111111111> and <@!222222222222222222> <@111111111111111111>");
   assert.deepStrictEqual(t, [
     { id: "111111111111111111", kind: "mention" },
     { id: "222222222222222222", kind: "mention" },
-    { id: "333333333333333333", kind: "reply" },
   ]);
-  // replying to someone you also @mentioned counts once, as a mention
-  assert.strictEqual(extractTargets("ty <@111111111111111111>", "111111111111111111").length, 1);
   // role mentions are ignored
-  assert.strictEqual(extractTargets("thanks <@&444444444444444444>", null).length, 0);
+  assert.strictEqual(extractTargets("thanks <@&444444444444444444>").length, 0);
 });
 
 const cand = (id, over = {}) => ({ id, kind: "mention", isBot: false, isHelper: true, participated: true, recentRepAt: null, ...over });
@@ -324,13 +321,14 @@ sq("flow: only the opener or a moderator can give rep in a ticket", async () => 
   assert.strictEqual((await store.getSummary(H1)).pending, 1, "Elden Moderator can give rep");
 });
 
-sq("flow: replying to a helper's message counts as a 'reply' rep without needing an @", async () => {
-  const w = world({ members: baseMembers(), history: [OPENER], ticket: T() });
-  const { msg } = w.send(OPENER, "thank you so much", { replyTo: H1 });
+sq("flow: OWNER RULE — replying to a helper with thanks (no @mention) records NO rep", async () => {
+  // own channel id: the how-to hint is once per ticket and other tests use T1
+  const w = world({ members: baseMembers(), history: [OPENER, H1], ticket: T({ channel_id: "T_REPLY" }) });
+  const { msg, reactions, replies } = w.send(OPENER, "thank you so much", { replyTo: H1 });
   await service.handleRepMessage(msg, w.ticket);
-  const log = await store.getLog(H1, "received");
-  assert.strictEqual(log.length, 1);
-  assert.strictEqual(log[0].kind, "reply");
+  assert.strictEqual((await store.getLog(H1, "received")).length, 0);
+  assert.strictEqual(reactions.length, 0);
+  assert.match(text(replies), /@mention the helper's name/, "explains how to give rep instead");
 });
 
 sq("flow: same person can't rep the same helper again within 24h (tells them when they can)", async () => {

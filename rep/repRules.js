@@ -15,11 +15,12 @@ const REP_PHRASE_REGEX = /\b(?:thank\w*|thanx|thnx|thx|tysm|tyvm|tyty|ty)\b/i;
 const hasThanks = (content) => REP_PHRASE_REGEX.test(content || "");
 
 /**
- * Who a message is aimed at: users @mentioned in the text, plus the author of
- * the message it replies to. Order is kept (first mentioned first).
- * @returns {Array<{id: string, kind: "mention"|"reply"}>}
+ * Who a message is aimed at: users @mentioned in the text, in order.
+ * Owner's rule: rep needs an @mention. Replying to someone's message (even
+ * with the reply ping on) does NOT count — the ping isn't in the text.
+ * @returns {Array<{id: string, kind: "mention"}>}
  */
-function extractTargets(content, replyAuthorId) {
+function extractTargets(content) {
   const seen = new Set();
   const out = [];
   const re = /<@!?(\d{15,25})>/g;
@@ -28,9 +29,6 @@ function extractTargets(content, replyAuthorId) {
     if (seen.has(m[1])) continue;
     seen.add(m[1]);
     out.push({ id: m[1], kind: "mention" });
-  }
-  if (replyAuthorId && !seen.has(replyAuthorId)) {
-    out.push({ id: replyAuthorId, kind: "reply" });
   }
   return out;
 }
